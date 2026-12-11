@@ -467,13 +467,19 @@ bool textureLockAsync(uint32_t method,const uint32_t* args,uint32_t* count,uint3
         const bool fresh=texTouched.insert(key).second;
         if(off||rect||(flags&D3DLOCK_READONLY)||texLocks.count(key))return false;
         TexLock L;CompressedTexture* ct=o->compressed.texture.get();
+        bool streaming=false;  // D3DPOOL_DEFAULT + D3DUSAGE_DYNAMIC (MovieTexture): every lock rewrites the whole level
         if(ct){if(level>=ct->levels||ct->faces!=1)return false;L.pitch=ct->pitch(level);L.rows=(ct->mipHeight(level)+3)/4;L.rowBytes=L.pitch;}
         else{
             D3DSURFACE_DESC d{};if(FAILED(static_cast<IDirect3DTexture9*>(o->native)->GetLevelDesc(level,&d)))return false;
             if((d.Pool==D3DPOOL_DEFAULT&&!(d.Usage&D3DUSAGE_DYNAMIC))||(d.Usage&(D3DUSAGE_RENDERTARGET|D3DUSAGE_DEPTHSTENCIL)))return false;
+            streaming=d.Pool==D3DPOOL_DEFAULT&&(d.Usage&D3DUSAGE_DYNAMIC);
             try{L.rowBytes=rowBytes(d.Format,d.Width);}catch(...){return false;}
             L.rows=blockCompressed(d.Format)?(d.Height+3)/4:d.Height;L.pitch=(L.rowBytes+3)&~3u;
         }
+        // A re-lock without DISCARD may read-modify-write the current contents (car skin vinyl and custom rim
+        // compositing): the async guest buffer does not hold them, so it must take the synchronous path. Only first
+        // locks, DISCARD locks and dynamic streaming textures (movie relocks with Flags=0) go async.
+        if(!fresh&&!(flags&D3DLOCK_DISCARD)&&!streaming)return false;
         L.size=L.pitch*L.rows;if(!L.size||L.size>(8u<<20))return false;
         L.guest=allocateGuest(L.size);if(!L.guest)return false;if(fresh)std::memset(pointer(L.guest),0,L.size);
         texLocks[key]=L;write(out,L.pitch);write(out+4,L.guest);*count=5;*result=D3D_OK;return true;
