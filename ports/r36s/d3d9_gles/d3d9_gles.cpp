@@ -3098,7 +3098,9 @@ void IDirect3DDevice9GLES::applySamplerParams(int stage, IDirect3DBaseTexture9* 
         return v < 0 ? 0 : (v > 3 ? 3 : v);
     }();
     GLint targetBase = 0;
-    if (potato >= 2 && !is2DUI && obj->mipmapped() && !obj->renderTarget && obj->target == GL_TEXTURE_2D) {
+    const bool isAlphaTest = m_rs[D3DRS_ALPHATESTENABLE] && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS;
+    const bool isProjected = stage < kMaxTSS && (m_tss[stage][D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED) != 0;
+    if (potato >= 2 && !is2DUI && !isAlphaTest && !isProjected && obj->mipmapped() && !obj->renderTarget && obj->target == GL_TEXTURE_2D) {
         const UINT maxDim = (potato == 2) ? 32u : 8u;
         UINT d = std::max(obj->width, obj->height);
         while (d > maxDim && static_cast<UINT>(targetBase + 1) < obj->d3dLevels) {
