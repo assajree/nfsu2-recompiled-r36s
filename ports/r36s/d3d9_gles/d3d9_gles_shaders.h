@@ -210,6 +210,9 @@ inline const char* alphaTestGLSL() {
 // D3D9 fixed-function fog applied after the pixel shader (ps < 3.0). PS variant key bits 16..18:
 enum FogKey : uint32_t { kFogNone = 0, kFogVertex = 1, kFogLinear = 2, kFogExp = 3, kFogExp2 = 4 };
 constexpr uint32_t kFogShift = 16;
+// PS variant key bits 20..31: 2 bits per stage (0..5) for ps_1_x D3DTTFF_PROJECTED divisor
+// (0 = off, 1 = .w / COUNT4 or default, 2 = .z / COUNT3, 3 = .y / COUNT2).
+constexpr uint32_t kProjShift = 20;
 inline std::string fogGLSL(uint32_t fogMode) {
     if (fogMode == kFogNone) return "";
     std::string s = "\t{\n";
@@ -409,6 +412,22 @@ private:
             while ((p = src.find("\nvec4 ps_t", p)) != std::string::npos) {
                 src.insert(p + 1, "highp ");
                 p += 7;
+            }
+            if (majorVersion() == 1) {
+                const uint32_t projKey = key >> kProjShift;
+                for (uint32_t s = 0; s < 6; ++s) {
+                    const uint32_t mode = (projKey >> (s * 2)) & 3u;
+                    if (!mode || (key & (1u << s))) continue;
+                    const char* q = (mode == 2u) ? ".z" : (mode == 3u) ? ".y" : ".w";
+                    const std::string t = "ps_t" + std::to_string(s);
+                    const std::string needle = "texture2D(ps_s" + std::to_string(s) + ", " + t + ".xy)";
+                    const std::string repl = "texture2D(ps_s" + std::to_string(s) + ", " + t + ".xy / max(" + t + q + ", 1e-5))";
+                    size_t rp = 0;
+                    while ((rp = src.find(needle, rp)) != std::string::npos) {
+                        src.replace(rp, needle.size(), repl);
+                        rp += repl.size();
+                    }
+                }
             }
             const uint32_t fogMode = (key >> kFogShift) & 7u;
             const char* prec = "precision mediump float;";
