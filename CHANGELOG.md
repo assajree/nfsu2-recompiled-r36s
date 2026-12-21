@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Fixed missing player headlight cones and broken or streaky road reflections on R36S/R36H.
+- Kept trees, foliage, headlight cones, and road reflections sharp in Potato Mode (32px/8px texture settings).
 
 ## [1.0.0] - 2026-12-11
 
