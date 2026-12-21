@@ -3105,10 +3105,20 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
     int ffpStages = 0;
     if (m_boundPS) {
         uint32_t cubeMask = 0;
+        uint32_t projKey = 0;
         for (int s = 0; s < kMaxStages; ++s) {
             if (m_boundTextures[s] && m_boundTextures[s]->GetType() == D3DRTYPE_CUBETEXTURE) cubeMask |= 1u << s;
         }
-        psVar = m_boundPS->getVariant(cubeMask | (fogMode << kFogShift));
+        if (m_boundPS->majorVersion() == 1) {
+            for (int s = 0; s < 6 && s < kMaxTSS; ++s) {
+                const DWORD tf = m_tss[s][D3DTSS_TEXTURETRANSFORMFLAGS];
+                if (!(tf & D3DTTFF_PROJECTED)) continue;
+                const DWORD cnt = tf & 0xFF;
+                const uint32_t mode = (cnt == D3DTTFF_COUNT3) ? 2u : (cnt == D3DTTFF_COUNT2) ? 3u : 1u;
+                projKey |= mode << (s * 2);
+            }
+        }
+        psVar = m_boundPS->getVariant(cubeMask | (fogMode << kFogShift) | (projKey << kProjShift));
         if (!psVar) return false;
         psHandle = psVar->glShader;
     } else {
