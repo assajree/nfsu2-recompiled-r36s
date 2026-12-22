@@ -68,12 +68,14 @@ Button names are the labels printed on the R36S. The layout follows the PS2 vers
 | **B** (bottom) | Accelerate | Select / Confirm |
 | **Y** (left) | Brake / Reverse | Space |
 | **A** (right) | Handbrake (E-Brake) | Back |
-| **X** (top) | Change camera | Engage GPS (World Map) |
-| **R1** | Nitrous | — |
-| **L1** | Look behind | — |
-| **R2 / L2** | Shift up / Shift down (manual gearbox) | — |
+| **X** (top) | Change camera | Engage GPS (World Map) / Customise |
+| **R1** | Nitrous | Next tab / category (`]`) |
+| **L1** | Look behind | Previous tab / category (`[`) |
+| **R2 / L2** | Shift up / Shift down (manual gearbox) | Zoom in (`Home`) / Zoom out (`End`) |
 | **Start** | Pause | Select / Confirm |
-| **Select** | Reset car | — |
+| **Select** | Reset car | Help / Legend (`H`) |
+| **L3** | Debug camera: next mode (`NFSU2_DEBUG_CAMERA=1`) | Race Options / Reset (`R`) |
+| **Right Stick** | Debug camera: turn/move (`NFSU2_DEBUG_CAMERA=1`) | Garage: turn camera around the car |
 | **Select + Start** | **Quit to the system menu** | **Quit to the system menu** |
 | **Select + R3** | Show/hide the frame counter | Show/hide the frame counter |
 

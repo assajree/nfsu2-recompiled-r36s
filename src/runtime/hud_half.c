@@ -170,16 +170,20 @@ void nfs_reflect_on_present(void) {
         init = 1;
         const char* e = getenv("NFSU2_HALF_REFLECT");
         if (e && *e) {
-            int v = atoi(e);
-            if (v == 1) v = 2;
-            if (v > 16) v = 16;
-            rate = v >= 2 ? v : 0;
+            if (strcmp(e, "static") == 0 || strcmp(e, "-1") == 0) {
+                rate = -1;
+            } else {
+                int v = atoi(e);
+                if (v == 1) v = 2;
+                if (v > 16) v = 16;
+                rate = v >= 2 ? v : 0;
+            }
         }
         const char* ec = getenv("NFSU2_CROWD");
         if (ec && *ec) crowdOvr = atoi(ec) ? 1 : 0;
         const char* ep = getenv("NFSU2_PARTICLES");
         if (ep && *ep) partOvr = atoi(ep) ? 1 : 0;
-        if (rate >= 2) {
+        if (rate >= 2 || rate < 0) {
             uint32_t found = 0;
             if (reflTableMatch(0x007FEE90u)) {
                 found = 0x007FEE90u;
@@ -191,7 +195,11 @@ void nfs_reflect_on_present(void) {
             if (found) {
                 tblAddr = found + 0x10u;
                 memcpy(origTbl, (const void*)ADDR(tblAddr), sizeof origTbl);
-                printf("[NFSU2 REFLECT] enabled: rate 1/%d, schedule table @ 0x%08x\n", rate, tblAddr);
+                if (rate < 0) {
+                    printf("[NFSU2 REFLECT] enabled: static (no updates), schedule table @ 0x%08x\n", tblAddr);
+                } else {
+                    printf("[NFSU2 REFLECT] enabled: rate 1/%d, schedule table @ 0x%08x\n", rate, tblAddr);
+                }
             } else {
                 printf("[NFSU2 REFLECT] schedule table signature not found; disabled\n");
                 rate = 0;
@@ -205,7 +213,7 @@ void nfs_reflect_on_present(void) {
     if (crowdOvr >= 0) *(uint32_t*)ADDR(0x00870CD0u) = (uint32_t)crowdOvr;
     if (partOvr >= 0)  *(uint32_t*)ADDR(0x00870CECu) = (uint32_t)partOvr;
 
-    if (rate < 2 || !tblAddr) return;
+    if ((rate >= 0 && rate < 2) || !tblAddr) return;
 
     const int driving = nfsGuestDriving();
     const uint32_t lvl = *(const uint32_t*)ADDR(0x00870CB8u);
@@ -220,15 +228,20 @@ void nfs_reflect_on_present(void) {
 
     const uint32_t div = lvl == 1u ? 6u : (lvl == 2u ? 4u : 1u);
     const uint32_t row0 = (lvl * 3u - 3u) * 2u;
-    const int doUpdate = (reflFrame++ % (uint32_t)rate) == 0u;
     uint32_t* dst = (uint32_t*)ADDR(tblAddr + row0 * 24u);
-    if (doUpdate) {
-        const uint32_t* src = origTbl[row0 + (reflStep++ % div)];
-        for (uint32_t i = 0; i < div; ++i) memcpy(dst + i * 6u, src, 24u);
-        ++stUpd;
-    } else {
+    if (rate < 0) {
         memset(dst, 0, div * 24u);
         ++stSkip;
+    } else {
+        const int doUpdate = (reflFrame++ % (uint32_t)rate) == 0u;
+        if (doUpdate) {
+            const uint32_t* src = origTbl[row0 + (reflStep++ % div)];
+            for (uint32_t i = 0; i < div; ++i) memcpy(dst + i * 6u, src, 24u);
+            ++stUpd;
+        } else {
+            memset(dst, 0, div * 24u);
+            ++stSkip;
+        }
     }
     dirty = 1;
 

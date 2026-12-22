@@ -364,8 +364,112 @@ void processFirst(){processEntry(true);}void processNext(){processEntry(false);}
 void closeHandle(){if(closeGuestFile(arg(0))||moduleSnapshots.erase(arg(0))||kernelHandleAliases.erase(arg(0))||threadHandles.erase(arg(0))||eventHandles.erase(arg(0))||eraseGuestMutex(arg(0))){ret(1,1);return;}lastError=6;ret(0,1);}
 struct RegistryValue {uint32_t type;std::vector<uint8_t> bytes;};
 std::map<std::string,RegistryValue> gameRegistry;
+std::map<std::string,RegistryValue> persistedRegistry;
+std::string persistedPreset;
 std::map<uint32_t,bool> registryHandles;
 uint32_t nextRegistryHandle=0xf0050000;
+bool isTransientRegistryKey(const std::string& name){return name=="install dir"||name=="language";}
+std::filesystem::path registryFilePath(){
+    if(hostGameRoot.empty())return {};
+    return std::filesystem::path(hostGameRoot)/"nfsu2_registry.ini";
+}
+std::string encodeRegistryValue(const RegistryValue& value){
+    if(value.type==4&&value.bytes.size()==4){
+        uint32_t v=0;std::memcpy(&v,value.bytes.data(),4);
+        return "dword:"+std::to_string(v);
+    }
+    if(value.type==1){
+        std::string s;
+        for(uint8_t c:value.bytes){
+            if(c==0)break;
+            if(c<0x20||c>=0x7f||c=='\\'||c=='\n'||c=='\r'){s.clear();break;}
+            s.push_back(static_cast<char>(c));
+        }
+        if(!s.empty()||(value.bytes.size()<=1))return "sz:"+s;
+    }
+    std::ostringstream out;out<<"hex:"<<value.type<<':';
+    for(uint8_t b:value.bytes)out<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(b);
+    return out.str();
+}
+bool decodeRegistryValue(const std::string& encoded,RegistryValue& out){
+    if(encoded.rfind("dword:",0)==0){
+        char* end=nullptr;unsigned long v=std::strtoul(encoded.c_str()+6,&end,0);
+        if(end==encoded.c_str()+6||*end!='\0')return false;
+        uint32_t u=static_cast<uint32_t>(v);
+        out.type=4;out.bytes.resize(4);std::memcpy(out.bytes.data(),&u,4);return true;
+    }
+    if(encoded.rfind("sz:",0)==0){
+        std::string s=encoded.substr(3);
+        out.type=1;out.bytes.assign(s.begin(),s.end());out.bytes.push_back('\0');return true;
+    }
+    if(encoded.rfind("hex:",0)==0){
+        size_t colon=encoded.find(':',4);if(colon==std::string::npos)return false;
+        char* end=nullptr;unsigned long t=std::strtoul(encoded.substr(4,colon-4).c_str(),&end,0);
+        if(*end!='\0')return false;
+        std::string hexStr=encoded.substr(colon+1);if(hexStr.size()%2!=0)return false;
+        out.type=static_cast<uint32_t>(t);out.bytes.clear();out.bytes.reserve(hexStr.size()/2);
+        for(size_t i=0;i<hexStr.size();i+=2){
+            unsigned int byteVal=0;
+            if(std::sscanf(hexStr.c_str()+i,"%02x",&byteVal)!=1)return false;
+            out.bytes.push_back(static_cast<uint8_t>(byteVal));
+        }
+        return true;
+    }
+    return false;
+}
+void savePersistedRegistry(){
+    auto path=registryFilePath();if(path.empty())return;
+    std::filesystem::path tmp=path;tmp+=".tmp";
+    std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+    if(!out.is_open())return;
+    out<<"# NFSU2 persistent guest registry (auto-managed)\n";
+    out<<"__preset="<<persistedPreset<<"\n";
+    for(const auto& kv:persistedRegistry){
+        if(!isTransientRegistryKey(kv.first))
+            out<<kv.first<<'='<<encodeRegistryValue(kv.second)<<"\n";
+    }
+    out.flush();
+    bool ok=out.good();
+    out.close();
+    if(ok){
+        std::error_code ec;
+        std::filesystem::rename(tmp,path,ec);
+        if(ec){std::filesystem::remove(tmp,ec);}
+    }else{
+        std::error_code ec;std::filesystem::remove(tmp,ec);
+    }
+}
+void loadPersistedRegistry(const std::string& currentPreset){
+    persistedPreset=currentPreset;
+    persistedRegistry.clear();
+    auto path=registryFilePath();if(path.empty())return;
+    std::ifstream in(path,std::ios::binary);if(!in.is_open())return;
+    std::string line,filePreset;
+    std::map<std::string,RegistryValue> loaded;
+    while(std::getline(in,line)){
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        if(line.empty()||line[0]=='#')continue;
+        size_t eq=line.find('=');if(eq==std::string::npos||eq==0)continue;
+        std::string key=lower(line.substr(0,eq));
+        std::string val=line.substr(eq+1);
+        if(key=="__preset"){filePreset=val;continue;}
+        if(isTransientRegistryKey(key))continue;
+        RegistryValue rv;
+        if(decodeRegistryValue(val,rv))loaded[key]=std::move(rv);
+    }
+    if(filePreset!=currentPreset){
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Registry preset changed; resetting %zu saved overrides",loaded.size());
+        savePersistedRegistry();
+        return;
+    }
+    persistedRegistry=std::move(loaded);
+    for(const auto& kv:persistedRegistry){
+        gameRegistry[kv.first]=kv.second;
+    }
+    if(!persistedRegistry.empty()){
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Registry loaded %zu persisted overrides",persistedRegistry.size());
+    }
+}
 void registryOpen(uint32_t output,uint32_t argc){
     auto key=lower(guestString(arg(1)));
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Registry open %08x\\%s",arg(0),key.c_str());
@@ -378,7 +482,9 @@ void registryOpen(uint32_t output,uint32_t argc){
         // Optional defaults for the game's own option values (DWORDs), e.g. the PC graphics options:
         // NFSU2_REGISTRY="g_TextureFiltering=2;g_FogEnable=1". Names are case-insensitive. Values the game
         // writes later (RegSetValueEx) override these for the rest of the session.
-        if(const char* defaults=std::getenv("NFSU2_REGISTRY")){
+        const char* defaults=std::getenv("NFSU2_REGISTRY");
+        std::string currentPreset=defaults?defaults:"";
+        if(defaults){
             std::string all(defaults);size_t start=0;
             while(start<all.size()){
                 size_t end=all.find(';',start);if(end==std::string::npos)end=all.size();
@@ -392,6 +498,7 @@ void registryOpen(uint32_t output,uint32_t argc){
                 start=end+1;
             }
         }
+        loadPersistedRegistry(currentPreset);
     }
     uint32_t handle=nextRegistryHandle++;registryHandles.emplace(handle,true);write32(output,handle);ret(0,argc);
 }
@@ -409,8 +516,17 @@ void regQueryValueExA(){
 void regSetValueExA(){
     if(!registryHandles.count(arg(0))){ret(6,6);return;}
     uint32_t size=arg(5);if(size>1048576){ret(87,6);return;}
+    std::string name=lower(guestString(arg(1)));
     RegistryValue value{arg(3),std::vector<uint8_t>(size)};if(size)std::memcpy(value.bytes.data(),ptr(arg(4),size),size);
-    gameRegistry[lower(guestString(arg(1)))]=std::move(value);ret(0,6);
+    gameRegistry[name]=value;
+    if(!isTransientRegistryKey(name)){
+        auto it=persistedRegistry.find(name);
+        if(it==persistedRegistry.end()||it->second.type!=value.type||it->second.bytes!=value.bytes){
+            persistedRegistry[name]=std::move(value);
+            savePersistedRegistry();
+        }
+    }
+    ret(0,6);
 }
 #include "guest_charset.inc"
 #include "guest_resources.inc"

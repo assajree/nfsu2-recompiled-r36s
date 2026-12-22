@@ -182,6 +182,7 @@ echo 0 | sudo tee /sys/class/vtconsole/vtcon1/bind > /dev/null 2>&1 || true
 #   NFSU2_SCREEN=854x480        # only if the panel size is detected wrongly
 #   NFSU2_ROTATE=90             # panel mounted rotated (90 or 270; portrait panels default to 90)
 #   NFSU2_SHOW_FPS=1            # frame counter on from the start (Select + R3 toggles it in game)
+#   NFSU2_DEBUG_CAMERA=1        # debug free camera: L3 cycles it, the right stick turns and moves it
 #   NFSU2_SKIP_INTRO=1          # fast boot: skip intro videos (EA/THX/Opening/PSA) without deleting files
 #   NFSU2_ATTRACT_MODE=auto     # auto: disable 30s Title Attract Mode if FMVOpening.vp6 is missing/skipped
 #                               # 0: always disable (keep Title music playing past 30s); 1: original behavior
@@ -207,17 +208,17 @@ case "$NFSU2_GRAPHICS" in
   potato_1)
     [ -z "$NFSU2_POTATO" ] && NFSU2_POTATO=1
     [ -z "$NFSU2_DRAW_DIST" ] && NFSU2_DRAW_DIST=200
-    [ -z "$NFSU2_DRAW_BUDGET" ] && NFSU2_DRAW_BUDGET=0
+    [ -z "$NFSU2_DRAW_BUDGET" ] && NFSU2_DRAW_BUDGET=500
     ;;
   potato_2)
     [ -z "$NFSU2_POTATO" ] && NFSU2_POTATO=2
     [ -z "$NFSU2_DRAW_DIST" ] && NFSU2_DRAW_DIST=200
-    [ -z "$NFSU2_DRAW_BUDGET" ] && NFSU2_DRAW_BUDGET=0
+    [ -z "$NFSU2_DRAW_BUDGET" ] && NFSU2_DRAW_BUDGET=450
     ;;
   potato_3)
     [ -z "$NFSU2_POTATO" ] && NFSU2_POTATO=3
     [ -z "$NFSU2_DRAW_DIST" ] && NFSU2_DRAW_DIST=200
-    [ -z "$NFSU2_DRAW_BUDGET" ] && NFSU2_DRAW_BUDGET=0
+    [ -z "$NFSU2_DRAW_BUDGET" ] && NFSU2_DRAW_BUDGET=400
     ;;
   *)
     [ -z "$NFSU2_POTATO" ] && NFSU2_POTATO=0
@@ -228,7 +229,7 @@ esac
 [ -z "$NFSU2_DISTANT_AI_RATE" ] && NFSU2_DISTANT_AI_RATE=0
 [ -z "$NFSU2_DISTANT_AI_DIST" ] && NFSU2_DISTANT_AI_DIST=45
 export NFSU2_POTATO NFSU2_DRAW_DIST NFSU2_DRAW_BUDGET NFSU2_LANG NFSU2_HALF_REFLECT NFSU2_DISTANT_AI_RATE NFSU2_DISTANT_AI_DIST
-for v in NFSU2_ASPECT NFSU2_RENDER_SCALE NFSU2_RENDER NFSU2_SCREEN NFSU2_ROTATE NFSU2_SHOW_FPS NFSU2_CROWD NFSU2_PARTICLES NFSU2_SUBTITLES NFSU2_SKIP_INTRO NFSU2_ATTRACT_MODE; do
+for v in NFSU2_ASPECT NFSU2_RENDER_SCALE NFSU2_RENDER NFSU2_SCREEN NFSU2_ROTATE NFSU2_SHOW_FPS NFSU2_CROWD NFSU2_PARTICLES NFSU2_SUBTITLES NFSU2_SKIP_INTRO NFSU2_ATTRACT_MODE NFSU2_DEBUG_CAMERA; do
   eval "[ -n \"\${$v:-}\" ] && export $v"
 done
 # HUD layout table of ThirteenAG's widescreen fix (MIT, see widescreen/LICENSE), used on wide screens
