@@ -559,7 +559,12 @@ void sub_005D62C0(void) {
     g_esp = sp + 16;   /* ret 0xc */
 }
 #define WALK_MAX 256
+extern void nfs_particle_set_cam(float x, float y, float z);
+
 static void sceneWalk(uint32_t self, uint32_t view, int dry) {
+    if (!dry && view && M32(view + 0x84u) == 1u) {
+        nfs_particle_set_cam(MF(view + 0x60u), MF(view + 0x64u), MF(view + 0x68u));
+    }
     updatePotatoNearDist(potatoLevel());
     uint32_t node[WALK_MAX]; uint8_t vis[WALK_MAX];
     int n = 1;

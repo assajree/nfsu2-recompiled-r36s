@@ -609,12 +609,20 @@ void perfThreadsReport(uint32_t frames, double wallMsPerFrame, double drawMsPerF
     }
     {
         static int64_t lu = 0, lb = 0, lw = 0, ld = 0;
+        static int64_t lfd = 0, lfn = 0, lfp = 0, lo = 0, lmo = 0, lmf = 0;
         using namespace d3d9_gles;
         const int64_t u = g_bufUnlocks.load(), b = g_bufUnlockBytes.load(), w = g_bufUnlockWholeBytes.load(), d = g_bufDynamicUnlocks.load();
+        const int64_t fd = g_bufFlagDiscard.load(), fn = g_bufFlagNoOverwrite.load(), fp = g_bufFlagPlain.load();
+        const int64_t o = g_bufOrphans.load(), mo = g_bufMapOk.load(), mf = g_bufMapFail.load(), rh = g_bufRingHits.load();
+        static int64_t lrh = 0;
         if (lastMaj >= 0)
-            std::printf("[NFSU2 PERF] buffer updates %.0f/frame (%.0f dynamic), %.1f KB/frame written into buffers totalling %.1f MB/frame\n",
-                        double(u - lu) / frames, double(d - ld) / frames, double(b - lb) / frames / 1024.0, double(w - lw) / frames / 1048576.0);
+            std::printf("[NFSU2 PERF] buffer updates %.0f/frame (%.0f dynamic: disc=%.0f noov=%.0f plain=%.0f, ring=%.0f orphan=%.0f map=%.0f fail=%.0f), %.1f KB/frame written into buffers totalling %.1f MB/frame\n",
+                        double(u - lu) / frames, double(d - ld) / frames,
+                        double(fd - lfd) / frames, double(fn - lfn) / frames, double(fp - lfp) / frames,
+                        double(rh - lrh) / frames, double(o - lo) / frames, double(mo - lmo) / frames, double(mf - lmf) / frames,
+                        double(b - lb) / frames / 1024.0, double(w - lw) / frames / 1048576.0);
         lu = u; lb = b; lw = w; ld = d;
+        lfd = fd; lfn = fn; lfp = fp; lo = o; lmo = mo; lmf = mf; lrh = rh;
     }
     if (lastMaj >= 0 && wallMsPerFrame > 0) r36sModel(gameMs, renderMs, drawMsPerFrame, drawsPerFrame, backgroundMs / wallMsPerFrame, freeMs / wallMsPerFrame, wallMsPerFrame);
     lastProc = proc;
@@ -1505,6 +1513,18 @@ void IDirect3DDevice9GLES::initVaoCache() {
         else std::sscanf(version, "%d", &major);
     }
     if (major < 3) return;
+#ifdef __ANDROID__
+    glesCaps().mapBufferRange = reinterpret_cast<GLESCaps::MapBufferRangeFn>(eglGetProcAddress("glMapBufferRange"));
+    glesCaps().unmapBuffer = reinterpret_cast<GLESCaps::UnmapBufferFn>(eglGetProcAddress("glUnmapBuffer"));
+#else
+    glesCaps().mapBufferRange = reinterpret_cast<GLESCaps::MapBufferRangeFn>(SDL_GL_GetProcAddress("glMapBufferRange"));
+    glesCaps().unmapBuffer = reinterpret_cast<GLESCaps::UnmapBufferFn>(SDL_GL_GetProcAddress("glUnmapBuffer"));
+#endif
+    if (const char* vs = std::getenv("NFSU2_VBO_STREAM"); vs && *vs) {
+        glesCaps().vboStreamMode = std::atoi(vs);
+    }
+    std::printf("[D3D9 GLES] dynamic VBO streaming: mode=%d mapBufferRange=%d (NFSU2_VBO_STREAM=0|1|2)\n",
+                glesCaps().vboStreamMode, (glesCaps().mapBufferRange && glesCaps().unmapBuffer) ? 1 : 0);
 #ifdef __ANDROID__
     m_vao.genVertexArrays = reinterpret_cast<void (*)(GLsizei, GLuint*)>(eglGetProcAddress("glGenVertexArrays"));
     m_vao.bindVertexArray = reinterpret_cast<void (*)(GLuint)>(eglGetProcAddress("glBindVertexArray"));
@@ -3052,10 +3072,21 @@ void IDirect3DDevice9GLES::applyRenderStates() {
         glCullFace(cull == D3DCULL_CW ? GL_FRONT : GL_BACK);
     }
 
+    static const int s_partOpaque = []() {
+        const char* e = std::getenv("NFSU2_PARTICLES_OPAQUE");
+        return e ? std::atoi(e) : 0; /* 0=off, 1=opaque (ref=90), 2..255=opaque with custom alphaRef */
+    }();
+    const bool opaqueParticleSmoke = (s_partOpaque != 0) &&
+        m_rs[D3DRS_ZENABLE] != D3DZB_FALSE &&
+        m_rs[D3DRS_ALPHABLENDENABLE] &&
+        m_rs[D3DRS_DESTBLEND] == D3DBLEND_INVSRCALPHA &&
+        m_streams[0].stride == 24u &&
+        m_streams[0].buffer && m_streams[0].buffer->isRingStreamed();
+
     const bool depth = m_rs[D3DRS_ZENABLE] != D3DZB_FALSE && m_currentDepthBuffer != nullptr;
     if (depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
     glDepthFunc(convertCompareFunc(static_cast<D3DCMPFUNC>(m_rs[D3DRS_ZFUNC])));
-    glDepthMask(m_rs[D3DRS_ZWRITEENABLE] ? GL_TRUE : GL_FALSE);
+    glDepthMask((m_rs[D3DRS_ZWRITEENABLE] || opaqueParticleSmoke) ? GL_TRUE : GL_FALSE);
 
     float bias, slope;
     std::memcpy(&bias, &m_rs[D3DRS_DEPTHBIAS], 4);
@@ -3068,7 +3099,7 @@ void IDirect3DDevice9GLES::applyRenderStates() {
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
 
-    if (m_rs[D3DRS_ALPHABLENDENABLE]) {
+    if (m_rs[D3DRS_ALPHABLENDENABLE] && !opaqueParticleSmoke) {
         glEnable(GL_BLEND);
         bool usesConstant = false;
         DWORD src = m_rs[D3DRS_SRCBLEND], dst = m_rs[D3DRS_DESTBLEND];
@@ -3344,8 +3375,22 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
     if (lp->vpFlipLoc != -1 && lp->lastFlip != flip) { glUniform1f(lp->vpFlipLoc, flip); lp->lastFlip = flip; }
     {
         const DWORD func = m_rs[D3DRS_ALPHAFUNC];
-        const float f = (m_rs[D3DRS_ALPHATESTENABLE] && func != D3DCMP_ALWAYS) ? static_cast<float>(func) : 0.0f;
-        const float ref = static_cast<float>(m_rs[D3DRS_ALPHAREF] & 0xFF);
+        float f = (m_rs[D3DRS_ALPHATESTENABLE] && func != D3DCMP_ALWAYS) ? static_cast<float>(func) : 0.0f;
+        float ref = static_cast<float>(m_rs[D3DRS_ALPHAREF] & 0xFF);
+        static const int s_partOpaque = []() {
+            const char* e = std::getenv("NFSU2_PARTICLES_OPAQUE");
+            return e ? std::atoi(e) : 0;
+        }();
+        const bool opaqueParticleSmoke = (s_partOpaque != 0) &&
+            !upData && m_rs[D3DRS_ZENABLE] != D3DZB_FALSE &&
+            m_rs[D3DRS_ALPHABLENDENABLE] &&
+            m_rs[D3DRS_DESTBLEND] == D3DBLEND_INVSRCALPHA &&
+            m_streams[0].stride == 24u &&
+            m_streams[0].buffer && m_streams[0].buffer->isRingStreamed();
+        if (opaqueParticleSmoke) {
+            f = static_cast<float>(D3DCMP_GREATER);
+            ref = static_cast<float>(s_partOpaque > 1 ? (s_partOpaque & 0xFF) : 90);
+        }
         if (lp->alphaTestLoc != -1 && (lp->lastAlpha[0] != f || lp->lastAlpha[1] != ref)) {
             glUniform4f(lp->alphaTestLoc, f, ref, 0.0f, 0.0f);
             lp->lastAlpha[0] = f;
@@ -3416,7 +3461,8 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
                 const auto& e = elems[i];
                 const StreamBinding& sb = m_streams[e.Stream];
                 if (!sb.buffer) continue;
-                const int64_t off = static_cast<int64_t>(sb.offset) + e.Offset + static_cast<int64_t>(baseVertex) * sb.stride;
+                if (sb.buffer->isRingStreamed()) { ok = false; break; }
+                const int64_t off = static_cast<int64_t>(sb.offset) + sb.buffer->getStreamOffset() + e.Offset + static_cast<int64_t>(baseVertex) * sb.stride;
                 if (off < 0 || off > 0xFFFFFFFFLL || sb.stride > 0xFFFFu) { ok = false; break; }
                 GLint size = 4;
                 GLenum type = GL_FLOAT;
@@ -3547,7 +3593,7 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
             } else {
                 const StreamBinding& sb = m_streams[e.Stream];
                 if (!sb.buffer) continue;
-                const int64_t off = static_cast<int64_t>(sb.offset) + e.Offset + static_cast<int64_t>(baseVertex) * sb.stride;
+                const int64_t off = static_cast<int64_t>(sb.offset) + sb.buffer->getStreamOffset() + e.Offset + static_cast<int64_t>(baseVertex) * sb.stride;
                 if (off < 0) continue;
                 glBindBuffer(GL_ARRAY_BUFFER, sb.buffer->getVBO());
                 ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(off));

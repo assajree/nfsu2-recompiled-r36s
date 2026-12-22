@@ -22,6 +22,18 @@ class IDirect3DVertexShader9GLES;
 class IDirect3DPixelShader9GLES;
 
 // Set once by the device after the GL context exists.
+#ifndef GL_STREAM_DRAW
+#define GL_STREAM_DRAW 0x88E0
+#endif
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_RANGE_BIT
+#define GL_MAP_INVALIDATE_RANGE_BIT 0x0004
+#endif
+#ifndef GL_MAP_UNSYNCHRONIZED_BIT
+#define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
+#endif
 struct GLESCaps {
     bool npot = true;              // GL_OES_texture_npot (full NPOT incl. mipmaps and wrap)
     bool depth24Stencil8 = false;  // GL_OES_packed_depth_stencil
@@ -29,6 +41,11 @@ struct GLESCaps {
     bool blendMinMax = false;      // GL_EXT_blend_minmax
     bool halfFloatVertex = false;  // GL_OES_vertex_half_float
     bool es3 = false;              // OpenGL ES 3.0+ (GL_TEXTURE_BASE_LEVEL)
+    using MapBufferRangeFn = void* (*)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+    using UnmapBufferFn = GLboolean (*)(GLenum);
+    MapBufferRangeFn mapBufferRange = nullptr;
+    UnmapBufferFn unmapBuffer = nullptr;
+    int vboStreamMode = 2;         // NFSU2_VBO_STREAM: 0=glBufferSubData, 1=orphan+unsync, 2=ring bump-allocator (default)
 };
 inline GLESCaps& glesCaps() { static GLESCaps c; return c; }
 
@@ -132,6 +149,84 @@ inline std::atomic<int64_t> g_texReadbackFails{0}; // re-locks whose previous co
 // Buffer updates (cumulative): count, bytes written, and size of the whole buffer they landed in (what a
 // driver that copies a buffer still in use by the GPU has to copy).
 inline std::atomic<int64_t> g_bufUnlocks{0}, g_bufUnlockBytes{0}, g_bufUnlockWholeBytes{0}, g_bufDynamicUnlocks{0};
+inline std::atomic<int64_t> g_bufFlagDiscard{0}, g_bufFlagNoOverwrite{0}, g_bufFlagPlain{0};
+inline std::atomic<int64_t> g_bufOrphans{0}, g_bufMapOk{0}, g_bufMapFail{0}, g_bufRingHits{0};
+
+inline void uploadDynamicBufferRange(GLenum target, UINT length, UINT offset, UINT size, const uint8_t* src, DWORD flags, bool isDynamic,
+                                     UINT* ringCap = nullptr, UINT* ringCursor = nullptr, UINT* streamBase = nullptr) {
+    if (size == 0) return;
+    const auto& caps = glesCaps();
+    const bool isDiscard = (flags & D3DLOCK_DISCARD) != 0;
+    const bool isNoOverwrite = (flags & D3DLOCK_NOOVERWRITE) != 0;
+    if (isDynamic) {
+        if (isDiscard) ++g_bufFlagDiscard;
+        else if (isNoOverwrite) ++g_bufFlagNoOverwrite;
+        else ++g_bufFlagPlain;
+    }
+    if (isDynamic && caps.vboStreamMode > 0 && caps.mapBufferRange && caps.unmapBuffer) {
+        if (isDiscard) {
+            // Mode 2: ring bump-allocator inside a single GL_STREAM_DRAW buffer.
+            // Drops per-unlock glBufferData(NULL) orphan churn (e.g. 82/frame -> 0-1/frame).
+            if (caps.vboStreamMode >= 2 && ringCap && ringCursor && streamBase && offset == 0) {
+                const UINT wantCap = std::max<UINT>(length, 262144u);
+                const UINT aligned = (size + 63u) & ~63u;
+                if (aligned <= wantCap / 2u) {
+                    if (*ringCap < wantCap) {
+                        glBufferData(target, wantCap, nullptr, GL_STREAM_DRAW);
+                        ++g_bufOrphans;
+                        *ringCap = wantCap;
+                        *ringCursor = 0;
+                    } else if (*ringCursor + aligned > *ringCap) {
+                        glBufferData(target, *ringCap, nullptr, GL_STREAM_DRAW);
+                        ++g_bufOrphans;
+                        *ringCursor = 0;
+                    } else {
+                        ++g_bufRingHits;
+                    }
+                    void* dst = caps.mapBufferRange(target, *ringCursor, size, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+                    if (dst) {
+                        std::memcpy(dst, src, size);
+                        caps.unmapBuffer(target);
+                        *streamBase = *ringCursor;
+                        *ringCursor += aligned;
+                        ++g_bufMapOk;
+                        return;
+                    }
+                    ++g_bufMapFail;
+                }
+            }
+            if (ringCap && *ringCap > length) {
+                // Full-size discard on a ring-backed buffer: reset cursor and orphan once.
+                glBufferData(target, *ringCap, nullptr, GL_STREAM_DRAW);
+                if (ringCursor) *ringCursor = 0;
+                if (streamBase) *streamBase = 0;
+            } else {
+                glBufferData(target, length, nullptr, GL_STREAM_DRAW);
+            }
+            ++g_bufOrphans;
+            void* dst = caps.mapBufferRange(target, offset, size, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+            if (dst) {
+                std::memcpy(dst, src, size);
+                caps.unmapBuffer(target);
+                ++g_bufMapOk;
+                return;
+            }
+            ++g_bufMapFail;
+        } else if (isNoOverwrite || caps.vboStreamMode >= 2) {
+            const UINT dstOff = (streamBase ? *streamBase : 0u) + offset;
+            void* dst = caps.mapBufferRange(target, dstOff, size, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+            if (dst) {
+                std::memcpy(dst, src, size);
+                caps.unmapBuffer(target);
+                ++g_bufMapOk;
+                return;
+            }
+            ++g_bufMapFail;
+        }
+    }
+    const UINT dstOff = (streamBase ? *streamBase : 0u) + offset;
+    glBufferSubData(target, dstOff, size, src);
+}
 
 // GL texture object shared by a D3D texture and its surfaces.
 struct GLTextureObject {
@@ -680,15 +775,19 @@ public:
         *ppbData = m_data.data() + OffsetToLock;
         m_lockedOffset = OffsetToLock;
         m_lockedSize = size;
+        m_lockedFlags = Flags;
         return D3D_OK;
     }
 
     STDMETHOD(Unlock)() override {
         ++g_bufUnlocks; g_bufUnlockBytes += m_lockedSize; g_bufUnlockWholeBytes += m_length;
-        if (m_usage & D3DUSAGE_DYNAMIC) ++g_bufDynamicUnlocks;
+        const bool isDyn = (m_usage & D3DUSAGE_DYNAMIC) != 0;
+        if (isDyn) ++g_bufDynamicUnlocks;
         ensureGL();
         glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-        glBufferSubData(GL_ARRAY_BUFFER, m_lockedOffset, m_lockedSize, m_data.data() + m_lockedOffset);
+        uploadDynamicBufferRange(GL_ARRAY_BUFFER, m_length, m_lockedOffset, m_lockedSize,
+                                 m_data.data() + m_lockedOffset, m_lockedFlags, isDyn,
+                                 &m_ringCap, &m_ringCursor, &m_streamBase);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         ++m_dataRevision;
         return D3D_OK;
@@ -708,6 +807,8 @@ public:
     }
 
     GLuint getVBO() const { ensureGL(); return m_vbo; }
+    UINT getStreamOffset() const { return m_streamBase; }
+    bool isRingStreamed() const { return m_ringCap != 0; }
     GLuint getSwizzledColorVBO(UINT stride, UINT colorOffset) {
         ensureGL();
         if (!stride || colorOffset + sizeof(uint32_t) > stride) return m_vbo;
@@ -767,6 +868,10 @@ private:
     std::vector<SwizzledColorBuffer> m_swizzledColors;
     UINT m_lockedOffset = 0;
     UINT m_lockedSize = 0;
+    DWORD m_lockedFlags = 0;
+    UINT m_ringCap = 0;
+    UINT m_ringCursor = 0;
+    UINT m_streamBase = 0;
 };
 
 // -----------------------------------------------------------------------------
@@ -807,6 +912,7 @@ public:
         *ppbData = m_data.data() + OffsetToLock;
         m_lockedOffset = OffsetToLock;
         m_lockedSize = size;
+        m_lockedFlags = Flags;
         return D3D_OK;
     }
 
@@ -814,8 +920,10 @@ public:
         ensureGL();
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ibo);
         ++g_bufUnlocks; g_bufUnlockBytes += m_lockedSize; g_bufUnlockWholeBytes += m_length;
-        if (m_usage & D3DUSAGE_DYNAMIC) ++g_bufDynamicUnlocks;
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, m_lockedOffset, m_lockedSize, m_data.data() + m_lockedOffset);
+        const bool isDyn = (m_usage & D3DUSAGE_DYNAMIC) != 0;
+        if (isDyn) ++g_bufDynamicUnlocks;
+        uploadDynamicBufferRange(GL_ELEMENT_ARRAY_BUFFER, m_length, m_lockedOffset, m_lockedSize,
+                                 m_data.data() + m_lockedOffset, m_lockedFlags, isDyn);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         return D3D_OK;
     }
@@ -845,6 +953,7 @@ private:
     std::vector<uint8_t> m_data;
     UINT m_lockedOffset = 0;
     UINT m_lockedSize = 0;
+    DWORD m_lockedFlags = 0;
 };
 
 // -----------------------------------------------------------------------------

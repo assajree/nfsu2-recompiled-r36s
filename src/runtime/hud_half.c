@@ -147,6 +147,11 @@ void sub_005361B0(void) {
  * NFSU2_CROWD=0|1 and NFSU2_PARTICLES=0|1 optionally override g_CrowdEnable (0x870CD0) and
  * g_ParticleSystemEnable (0x870CEC) at runtime.
  */
+/* Forward declaration for per-frame particle budget reset. */
+#if defined(NFS_R36S) && (NFS_EXE_VARIANT == NFS_EXE_V10)
+void nfs_particles_on_present(void);
+#endif
+
 static int reflTableMatch(uint32_t base) {
     static const uint32_t row0[6] = {1, 0, 0, 0, 0, 0};
     static const uint32_t row1[6] = {0, 1, 0, 0, 0, 0};
@@ -212,6 +217,10 @@ void nfs_reflect_on_present(void) {
 
     if (crowdOvr >= 0) *(uint32_t*)ADDR(0x00870CD0u) = (uint32_t)crowdOvr;
     if (partOvr >= 0)  *(uint32_t*)ADDR(0x00870CECu) = (uint32_t)partOvr;
+
+#if defined(NFS_R36S) && (NFS_EXE_VARIANT == NFS_EXE_V10)
+    nfs_particles_on_present();
+#endif
 
     if ((rate >= 0 && rate < 2) || !tblAddr) return;
 
@@ -716,7 +725,388 @@ void sub_0048AC80(void) {
         g_eax = (uint32_t)aiPx;
     }
 }
+/* ---- Granular Particle System Control (v10: sub_00491E10 emitter + sub_0061EEA0 rain + sub_005C0AE0/sub_005CDE20 quad batcher) ---- */
+extern void sub_00491E10_orig(void);
+extern void sub_0061EEA0_orig(void);
+extern void sub_005C0AE0_orig(void);
+extern void sub_005CDE20_orig(void);
+
+static int g_partInit = 0;
+static int g_partDensity = 100;     /* 0..100 (% of emitters kept via deterministic accumulator) */
+static int g_partMaxFrame = 0;      /* 0 = unlimited, >0 = max emitters/frame */
+static int g_partMaxQuads = 0;      /* 0 = unlimited, >0 = max sub_005C0AE0 quad calls/frame (Option A) */
+static int g_partBatchMode = 0;     /* 0=passthrough, 1=adjacent coalesce, 2=sort+merge (Option B) */
+static int g_partScalePct = 100;    /* 50..300 (% quad width/height scale in sub_005C0AE0) */
+static float g_partScale = 1.0f;
+static int g_partAlphaPct = 100;    /* 50..300 (% alpha boost on [q+0x2C] in 0..255 range, clamped to 255.0) */
+static float g_partAlpha = 1.0f;
+static float g_partNearCull = 0.0f; /* 0..15 m (cull quads closer than this to player camera) */
+static float g_partNearCullSq = 0.0f;
+static float g_partCamX = 0.0f, g_partCamY = 0.0f, g_partCamZ = 0.0f;
+static int g_partHasCam = 0;
+
+void nfs_particle_set_cam(float x, float y, float z) {
+    g_partCamX = x;
+    g_partCamY = y;
+    g_partCamZ = z;
+    g_partHasCam = 1;
+}
+static int g_partRain = 1;          /* 0|1: sub_0061EEA0 */
+static int g_partMaxPrio = 3;       /* 0..3: max EmitterSpec+0x1F value allowed */
+static int g_partAlwaysOn = 1;      /* 0|1: let EmitterSpec+0x21 bypass off/thinning */
+static int g_partLog = 0;           /* 0|1: diagnostic stats every 120 frames */
+static int g_partForceEnable = -1;  /* -1 = leave game setting, 0|1 = override g_ParticleSystemEnable */
+static int g_partFrameCount = 0;
+static int g_partFrameKept = 0;
+static int g_partQuadKept = 0;
+static int g_partAccum = 0;
+static uint32_t g_partStatFrames = 0, g_partStatCalls = 0, g_partStatKept = 0;
+static uint32_t g_partStatSkipDens = 0, g_partStatSkipCap = 0, g_partStatSkipPrio = 0, g_partStatRainSkip = 0;
+static uint32_t g_quadStatCalls = 0, g_quadStatKept = 0, g_quadStatSkip = 0, g_quadStatFlushes = 0;
+static uint32_t g_quadStatAdjSame = 0, g_quadStatUniqSum = 0;
+static uint32_t g_quadLastTex = 0, g_quadLastFx = 0;
+static int g_quadHasLast = 0;
+static uint64_t g_quadUniqKeys[64];
+static int g_quadUniqCount = 0;
+static int g_quadReplayGuard = 0;
+
+/* Option B sort/merge queue (stores raw 0x58-byte ParticleQuad snapshot + original guest ptr). */
+#define NFSU2_QBUF_MAX 512
+struct PQuadEntry {
+    uint32_t tex;
+    uint32_t fx;
+    uint32_t origOrder;
+    uint8_t data[0x58];
+};
+static struct PQuadEntry g_qbuf[NFSU2_QBUF_MAX];
+static int g_qbufCount = 0;
+static uint32_t g_qbufScratchAddr = 0;
+
+static void partApplyPreset(const char* p) {
+    if (!p || !*p) return;
+    if (strcmp(p, "off") == 0) {
+        g_partForceEnable = 0; g_partDensity = 0; g_partMaxFrame = 0; g_partMaxQuads = 0; g_partRain = 0; g_partMaxPrio = 0; g_partAlwaysOn = 0;
+    } else if (strcmp(p, "low") == 0) {
+        g_partForceEnable = 1; g_partDensity = 35; g_partMaxFrame = 8; g_partMaxQuads = 24; g_partRain = 0; g_partMaxPrio = 2; g_partAlwaysOn = 1;
+    } else if (strcmp(p, "medium") == 0) {
+        g_partForceEnable = 1; g_partDensity = 60; g_partMaxFrame = 16; g_partMaxQuads = 48; g_partRain = 0; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+    } else if (strcmp(p, "high") == 0) {
+        g_partForceEnable = 1; g_partDensity = 80; g_partMaxFrame = 32; g_partMaxQuads = 80; g_partRain = 1; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+    } else if (strcmp(p, "full") == 0) {
+        g_partForceEnable = 1; g_partDensity = 100; g_partMaxFrame = 0; g_partMaxQuads = 0; g_partRain = 1; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+    }
+}
+
+static void partInit(void) {
+    if (g_partInit) return;
+    g_partInit = 1;
+    const char* preset = getenv("NFSU2_PARTICLES_PRESET");
+    if (preset && *preset) partApplyPreset(preset);
+
+    const char* e;
+    if ((e = getenv("NFSU2_PARTICLES_DENSITY")) && *e) {
+        int v = atoi(e); if (v < 0) v = 0; if (v > 100) v = 100;
+        g_partDensity = v;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_MAX_FRAME")) && *e) {
+        int v = atoi(e); if (v < 0) v = 0; if (v > 256) v = 256;
+        g_partMaxFrame = v;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_MAX_QUADS")) && *e) {
+        int v = atoi(e); if (v < 0) v = 0; if (v > 512) v = 512;
+        g_partMaxQuads = v;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_BATCH")) && *e) {
+        int v = atoi(e); if (v < 0) v = 0; if (v > 2) v = 2;
+        g_partBatchMode = v;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_SCALE")) && *e) {
+        int v = atoi(e); if (v < 50) v = 50; if (v > 300) v = 300;
+        g_partScalePct = v;
+        g_partScale = (float)v / 100.0f;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_ALPHA")) && *e) {
+        int v = atoi(e); if (v < 50) v = 50; if (v > 300) v = 300;
+        g_partAlphaPct = v;
+        g_partAlpha = (float)v / 100.0f;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_NEAR_CULL")) && *e) {
+        float v = (float)atof(e); if (v < 0.0f) v = 0.0f; if (v > 15.0f) v = 15.0f;
+        g_partNearCull = v;
+        g_partNearCullSq = v * v;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_RAIN")) && *e) g_partRain = atoi(e) ? 1 : 0;
+    if ((e = getenv("NFSU2_PARTICLES_PRIORITY")) && *e) {
+        int v = atoi(e); if (v < 0) v = 0; if (v > 3) v = 3;
+        g_partMaxPrio = v;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_ALWAYSON")) && *e) g_partAlwaysOn = atoi(e) ? 1 : 0;
+    if ((e = getenv("NFSU2_PARTICLES_LOG")) && *e) g_partLog = atoi(e) ? 1 : 0;
+
+    if ((preset && *preset) || g_partDensity != 100 || g_partMaxFrame != 0 || g_partMaxQuads != 0 ||
+        g_partBatchMode != 0 || g_partScalePct != 100 || g_partAlphaPct != 100 || g_partNearCull > 0.0f ||
+        !g_partRain || g_partMaxPrio != 3 || !g_partAlwaysOn || g_partLog) {
+        printf("[NFSU2 PARTICLE] preset=%s enable=%d density=%d%% max_frame=%d max_quads=%d batch=%d scale=%d%% alpha=%d%% near_cull=%.1fm rain=%d max_prio=%d alwayson=%d log=%d\n",
+               (preset && *preset) ? preset : "auto", g_partForceEnable, g_partDensity,
+               g_partMaxFrame, g_partMaxQuads, g_partBatchMode, g_partScalePct, g_partAlphaPct, g_partNearCull,
+               g_partRain, g_partMaxPrio, g_partAlwaysOn, g_partLog);
+    }
+}
+
+static int pquadCmp(const void* a, const void* b) {
+    const struct PQuadEntry* pa = (const struct PQuadEntry*)a;
+    const struct PQuadEntry* pb = (const struct PQuadEntry*)b;
+    if (pa->fx != pb->fx) return (pa->fx < pb->fx) ? -1 : 1;
+    if (pa->tex != pb->tex) return (pa->tex < pb->tex) ? -1 : 1;
+    return (pa->origOrder < pb->origOrder) ? -1 : (pa->origOrder > pb->origOrder);
+}
+
+static void partFlushQuadBuf(void) {
+    if (g_qbufCount <= 0) return;
+    if (g_partBatchMode >= 2 && g_qbufCount > 1) {
+        qsort(g_qbuf, (size_t)g_qbufCount, sizeof(g_qbuf[0]), pquadCmp);
+    }
+    const uint32_t savedEax = g_eax, savedEbx = g_ebx, savedEcx = g_ecx, savedEdx = g_edx;
+    const uint32_t savedEsi = g_esi, savedEdi = g_edi, savedEbp = g_ebp, savedEsp = g_esp;
+    const uint32_t scratchPtr = savedEsp - 0x80u; /* safe below current guest ESP */
+    g_quadReplayGuard = 1;
+    uint32_t curTex = 0, curFx = 0;
+    int open = 0;
+    for (int i = 0; i < g_qbufCount; ++i) {
+        if (open && (g_qbuf[i].tex != curTex || g_qbuf[i].fx != curFx)) {
+            g_esp = scratchPtr - 4u;
+            *(uint32_t*)ADDR(g_esp) = 0u;
+            sub_005CDE20_orig();
+            ++g_quadStatFlushes;
+            open = 0;
+        }
+        memcpy((void*)ADDR(scratchPtr), g_qbuf[i].data, sizeof(g_qbuf[i].data));
+        g_esp = scratchPtr - 8u;
+        *(uint32_t*)ADDR(g_esp) = 0u;
+        *(uint32_t*)ADDR(g_esp + 4u) = scratchPtr;
+        sub_005C0AE0_orig();
+        curTex = g_qbuf[i].tex;
+        curFx = g_qbuf[i].fx;
+        open = 1;
+    }
+    if (open) {
+        g_esp = scratchPtr - 4u;
+        *(uint32_t*)ADDR(g_esp) = 0u;
+        sub_005CDE20_orig();
+        ++g_quadStatFlushes;
+    }
+    g_quadReplayGuard = 0;
+    g_eax = savedEax; g_ebx = savedEbx; g_ecx = savedEcx; g_edx = savedEdx;
+    g_esi = savedEsi; g_edi = savedEdi; g_ebp = savedEbp; g_esp = savedEsp;
+    g_qbufCount = 0;
+}
+
+void nfs_particles_flush_deferred(void) {
+    if (!g_quadReplayGuard && g_qbufCount > 0) {
+        partFlushQuadBuf();
+    }
+}
+
+void nfs_particles_on_present(void) {
+    partInit();
+    if (g_partForceEnable >= 0) {
+        *(uint32_t*)ADDR(0x00870CECu) = (uint32_t)g_partForceEnable;
+    }
+    g_quadStatUniqSum += (uint32_t)g_quadUniqCount;
+    if (g_partLog && ++g_partStatFrames >= 120u) {
+        printf("[NFSU2 PARTICLE] avg/f: calls=%.1f kept=%.1f skip_dens=%.1f skip_cap=%.1f skip_prio=%.1f rain_skip=%.1f | quads: calls=%.1f kept=%.1f skip=%.1f flushes=%.1f adj_same=%.1f uniq_texfx=%.1f\n",
+               (double)g_partStatCalls / g_partStatFrames,
+               (double)g_partStatKept / g_partStatFrames,
+               (double)g_partStatSkipDens / g_partStatFrames,
+               (double)g_partStatSkipCap / g_partStatFrames,
+               (double)g_partStatSkipPrio / g_partStatFrames,
+               (double)g_partStatRainSkip / g_partStatFrames,
+               (double)g_quadStatCalls / g_partStatFrames,
+               (double)g_quadStatKept / g_partStatFrames,
+               (double)g_quadStatSkip / g_partStatFrames,
+               (double)g_quadStatFlushes / g_partStatFrames,
+               (double)g_quadStatAdjSame / g_partStatFrames,
+               (double)g_quadStatUniqSum / g_partStatFrames);
+        g_partStatFrames = g_partStatCalls = g_partStatKept = 0;
+        g_partStatSkipDens = g_partStatSkipCap = g_partStatSkipPrio = g_partStatRainSkip = 0;
+        g_quadStatCalls = g_quadStatKept = g_quadStatSkip = g_quadStatFlushes = 0;
+        g_quadStatAdjSame = g_quadStatUniqSum = 0;
+    }
+    g_partFrameCount = 0;
+    g_partFrameKept = 0;
+    g_partQuadKept = 0;
+    g_quadHasLast = 0;
+    g_quadUniqCount = 0;
+    g_qbufCount = 0;
+}
+
+void sub_00491E10(void) {
+    partInit();
+    /* Only apply filtering while actively driving in-game (GameFlowState == 6). */
+    const uint32_t state = *(const uint32_t*)ADDR(0x008654A4u);
+    if (state == 6u && (g_partDensity < 100 || g_partMaxFrame > 0 || g_partMaxPrio < 3 || !g_partAlwaysOn)) {
+        ++g_partStatCalls;
+        ++g_partFrameCount;
+        const uint32_t emitter = *(const uint32_t*)ADDR(g_esp + 4u);
+        const uint32_t spec = emitter ? *(const uint32_t*)ADDR(emitter + 0x1Cu) : 0u;
+        const int alwaysOn = spec ? (*(const uint8_t*)ADDR(spec + 0x21u) != 0) : 0;
+        int prio = spec ? (int)(int8_t)*(const uint8_t*)ADDR(spec + 0x1Fu) : 0;
+        if (prio < 0 || prio > 3) prio = 0;
+
+        if (!(g_partAlwaysOn && alwaysOn)) {
+            if (g_partDensity <= 0) {
+                ++g_partStatSkipDens;
+                g_esp += 16u; /* ret 0xc */
+                return;
+            }
+            if (prio > g_partMaxPrio) {
+                ++g_partStatSkipPrio;
+                g_esp += 16u;
+                return;
+            }
+            if (g_partMaxFrame > 0 && g_partFrameKept >= g_partMaxFrame) {
+                ++g_partStatSkipCap;
+                g_esp += 16u;
+                return;
+            }
+            if (g_partDensity < 100) {
+                g_partAccum += g_partDensity;
+                if (g_partAccum < 100) {
+                    ++g_partStatSkipDens;
+                    g_esp += 16u;
+                    return;
+                }
+                g_partAccum -= 100;
+            }
+        }
+        ++g_partFrameKept;
+        ++g_partStatKept;
+    } else if (g_partLog) {
+        ++g_partStatCalls;
+        ++g_partStatKept;
+    }
+    sub_00491E10_orig();
+}
+
+void sub_0061EEA0(void) {
+    partInit();
+    if (!g_partRain) {
+        ++g_partStatRainSkip;
+        g_esp += 4u; /* ret */
+        return;
+    }
+    sub_0061EEA0_orig();
+}
+
+void sub_005C0AE0(void) {
+    if (g_quadReplayGuard) {
+        sub_005C0AE0_orig();
+        return;
+    }
+    partInit();
+    const uint32_t q = *(const uint32_t*)ADDR(g_esp + 4u);
+    const uint32_t tex = q ? *(const uint32_t*)ADDR(q) : 0u;
+    const uint32_t fx  = q ? *(const uint32_t*)ADDR(q + 4u) : 0u;
+    const uint32_t state = *(const uint32_t*)ADDR(0x008654A4u);
+
+    if (g_partLog && state == 6u) {
+        ++g_quadStatCalls;
+        if (g_quadHasLast && tex == g_quadLastTex && fx == g_quadLastFx) {
+            ++g_quadStatAdjSame;
+        }
+        g_quadLastTex = tex;
+        g_quadLastFx = fx;
+        g_quadHasLast = 1;
+        const uint64_t key = ((uint64_t)fx << 32) | (uint64_t)tex;
+        int found = 0;
+        for (int i = 0; i < g_quadUniqCount; ++i) {
+            if (g_quadUniqKeys[i] == key) { found = 1; break; }
+        }
+        if (!found && g_quadUniqCount < 64) g_quadUniqKeys[g_quadUniqCount++] = key;
+    }
+
+    /* Near-camera cull: drop smoke/particle quads slammed right into the camera lens. */
+    if (state == 6u && q && g_partNearCullSq > 0.0f && g_partHasCam) {
+        const float px = *(const float*)ADDR(q + 0x10u);
+        const float py = *(const float*)ADDR(q + 0x14u);
+        const float pz = *(const float*)ADDR(q + 0x18u);
+        const float dx = px - g_partCamX, dy = py - g_partCamY, dz = pz - g_partCamZ;
+        if (dx * dx + dy * dy + dz * dz < g_partNearCullSq) {
+            ++g_quadStatSkip;
+            g_eax = 1u;
+            g_esp += 4u;
+            return;
+        }
+    }
+
+    /* Option A: cap total particle quads submitted per frame. */
+    if (state == 6u && g_partMaxQuads > 0 && g_partQuadKept >= g_partMaxQuads) {
+        ++g_quadStatSkip;
+        g_eax = 1u;
+        g_esp += 4u; /* cdecl ret */
+        return;
+    }
+    ++g_partQuadKept;
+    ++g_quadStatKept;
+
+    /* Option B: coalesce/sort quads inside batch window before flushing in sub_005CDE20. */
+    if (state == 6u && g_partBatchMode >= 1 && q && g_qbufCount < NFSU2_QBUF_MAX) {
+        struct PQuadEntry* e = &g_qbuf[g_qbufCount];
+        e->tex = tex;
+        e->fx = fx;
+        e->origOrder = (uint32_t)g_qbufCount;
+        memcpy(e->data, (const void*)ADDR(q), sizeof(e->data));
+        if (g_partScalePct != 100) {
+            float sx, sy;
+            memcpy(&sx, e->data + 0x30, sizeof(float));
+            memcpy(&sy, e->data + 0x34, sizeof(float));
+            sx *= g_partScale;
+            sy *= g_partScale;
+            memcpy(e->data + 0x30, &sx, sizeof(float));
+            memcpy(e->data + 0x34, &sy, sizeof(float));
+        }
+        if (g_partAlphaPct != 100) {
+            float a;
+            memcpy(&a, e->data + 0x2C, sizeof(float));
+            a *= g_partAlpha;
+            if (a > 255.0f) a = 255.0f;
+            memcpy(e->data + 0x2C, &a, sizeof(float));
+        }
+        ++g_qbufCount;
+        g_eax = 1u;
+        g_esp += 4u;
+        return;
+    }
+
+    if (state == 6u && q && g_partScalePct != 100) {
+        *(float*)ADDR(q + 0x30u) *= g_partScale;
+        *(float*)ADDR(q + 0x34u) *= g_partScale;
+    }
+    if (state == 6u && q && g_partAlphaPct != 100) {
+        float a = *(float*)ADDR(q + 0x2Cu) * g_partAlpha;
+        *(float*)ADDR(q + 0x2Cu) = (a > 255.0f) ? 255.0f : a;
+    }
+    sub_005C0AE0_orig();
+}
+
+void sub_005CDE20(void) {
+    if (g_quadReplayGuard) {
+        sub_005CDE20_orig();
+        return;
+    }
+    if (g_qbufCount > 0) {
+        partFlushQuadBuf();
+        g_eax = 1u;
+        g_esp += 4u;
+        return;
+    }
+    if (g_partLog && *(const uint32_t*)ADDR(0x0087074Cu) != 0u) {
+        ++g_quadStatFlushes;
+    }
+    sub_005CDE20_orig();
+}
 #else
+void nfs_particle_set_cam(float x, float y, float z) { (void)x; (void)y; (void)z; }
 int nfs_distant_ai_rate(void) { return 0; }
 int nfs_car_detail_active(void) { return 0; }
 int nfs_car_detail_filter_model(uint32_t model, uint32_t* flags, uint32_t solidCount) {
