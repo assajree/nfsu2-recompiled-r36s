@@ -56,7 +56,7 @@ WRAP_V10="sub_00664743 sub_00668FAA sub_006689E4 sub_00668EC5 sub_005361B0 sub_0
 WRAP="$(python3 "$ROOT/scripts/exe_variant.py" names $WRAP_V10)" || { echo "ERROR: exe_variant.py names failed"; exit 1; }
 CUR_EXE="$(python3 "$ROOT/scripts/exe_variant.py" current)"
 if [ "$CUR_EXE" = "v10" ]; then
-  WRAP="$WRAP sub_0050CEF0 sub_005535F0"
+  WRAP="$WRAP sub_0050CEF0 sub_005535F0 sub_00620860 sub_00616060 sub_0048AC80"
 fi
 echo "lifted from SPEED2.EXE $CUR_EXE"
 # Which source defines each wrapped function (rebuilt when the lifted code changes); each must be defined once.

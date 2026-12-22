@@ -247,14 +247,24 @@ static void initJumpShader(void) {
                         t == NFS_VA(0x005C5813) ? 0x86EB58 : t == NFS_VA(0x005C581B) ? 0x86EB54 : 0;
     }
 }
+extern int nfs_car_detail_active(void);
+extern int nfs_car_detail_filter_model(uint32_t model, uint32_t* flags, uint32_t solidCount);
+
 /* dry: no item calls (recorded into capList) and no write of [M+0x38]; returns 0 when the model had nothing */
 static int modelSubmit(uint32_t self, uint32_t sp, int dry, uint32_t* m38Out) {
     /* arguments: a0 the model instance, a1 its matrix, a2 the light context, a3 flags (its slot then holds the
      * chosen shader), a4 passed on to every item */
-    const uint32_t a0 = M32(sp + 4), a1 = M32(sp + 8), a2 = M32(sp + 0xC), flags = M32(sp + 0x10), a4 = M32(sp + 0x14);
+    const uint32_t a0 = M32(sp + 4), a1 = M32(sp + 8), a2 = M32(sp + 0xC), a4 = M32(sp + 0x14);
+    uint32_t flags = M32(sp + 0x10);
     const uint32_t P = M32(a0 + 0xC);
     if (!P) return 0;
     const uint32_t M = M32(P);
+    if (!dry && nfs_car_detail_active() > 0) {
+        if (nfs_car_detail_filter_model(a0, &flags, M32(M + 0x10))) {
+            *m38Out = 0;
+            return 1;
+        }
+    }
     const uint32_t typ = M32(M32(M + 0x3C) + 4);
     uint32_t m38 = M32(M + 0x38);
     if ((flags & 0x200) && M32(0x870CC4)) m38 = M32(0x870CD4) ? 0x7FF090u : 0x7FF0B4u;

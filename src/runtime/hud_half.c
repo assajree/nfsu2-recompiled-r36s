@@ -376,6 +376,319 @@ static int aiShouldSkipCtrl(uint32_t ctrl) {
 void nfs_ov_ai_drag(void)    { if (aiShouldSkipCtrl(g_ecx)) { g_esp += 8; return; } sub_0042DF50(); }
 void nfs_ov_ai_race(void)    { if (aiShouldSkipCtrl(g_ecx)) { g_esp += 8; return; } sub_0042C100(); }
 void nfs_ov_ai_traffic(void) { if (aiShouldSkipCtrl(g_ecx)) { g_esp += 8; return; } sub_00429DD0(); }
+
+/*
+ * ---- Non-Player Car Detail Reduction (NFSU2_AI_CAR_DETAIL / NFSU2_TRAFFIC_DETAIL: 0..3) ----
+ * Reduces rendering detail ONLY for AI Racer (Drag/Race) and Traffic cars while leaving the
+ * human Player car at full detail. Fail-safe: unknown DriverClass, Garage/Frontend
+ * (GameFlowState 0x8654A4 != 6), or non-driving state always renders at level 0.
+ *
+ *   0 = Off / Default (normal preset rendering)
+ *   1 = Effects Off (disable CarShadow, EnvMap, CarLighting, model flags & 0x200)
+ *   2 = Low LOD + No Extras (level 1 + force g_CarLodLevel=0, disable Headlights, skip additive/extra parts)
+ *   3 = Extreme / Potato (level 2 + keep only the main body model, skip wheels/spoilers/decals/sub-parts)
+ */
+extern void sub_00620860_orig(void);
+extern void sub_00616060_orig(void);
+extern void sub_0048AC80_orig(void);
+
+static int g_aiDetail = -1, g_trafDetail = -1, g_cdDebug = -1;
+static int g_aiMaxModels = 0, g_trafMaxModels = 0, g_aiLodPx = 0;
+static int g_curCarDetail = 0;       /* 0..3 for the car currently being rendered */
+static int g_curCarIsTraffic = 0;    /* 0 = AI Racer, 1 = Traffic */
+static int g_curCarModelIdx = 0;     /* sub_005C5600 call counter within current car render */
+static int g_curCarKeptBody = 0;     /* whether we kept the primary opaque body model at level 3 */
+static uint32_t g_stCdAiCars = 0, g_stCdTrafCars = 0, g_stCdPlayerCars = 0, g_stCdSkippedModels = 0, g_stCdKeptModels = 0;
+static uint32_t g_stCdLogFrame = 0;
+
+static void cdInit(void) {
+    if (g_aiDetail >= 0) return;
+    const char* ea = getenv("NFSU2_AI_CAR_DETAIL");
+    const char* et = getenv("NFSU2_TRAFFIC_DETAIL");
+    const char* eam = getenv("NFSU2_AI_MAX_MODELS");
+    const char* etm = getenv("NFSU2_TRAFFIC_MAX_MODELS");
+    const char* elp = getenv("NFSU2_AI_LOD_PX");
+    const char* ed = getenv("NFSU2_CAR_DETAIL_DEBUG");
+    int va = (ea && *ea) ? atoi(ea) : 0;
+    int vt = (et && *et) ? atoi(et) : 0;
+    int vam = (eam && *eam) ? atoi(eam) : 0;
+    int vtm = (etm && *etm) ? atoi(etm) : 0;
+    int vlp = (elp && *elp) ? atoi(elp) : 0;
+    if (va < 0) va = 0;
+    if (va > 3) va = 3;
+    if (vt < 0) vt = 0;
+    if (vt > 3) vt = 3;
+    if (vam < 0) vam = 0;
+    if (vam > 64) vam = 64;
+    if (vtm < 0) vtm = 0;
+    if (vtm > 64) vtm = 64;
+    if (vlp < 0) vlp = 0;
+    if (vlp > 400) vlp = 400;
+    g_aiMaxModels = vam;
+    g_trafMaxModels = vtm;
+    g_aiLodPx = vlp;
+    g_aiDetail = (vam > 0 || vlp > 0) ? (va > 0 ? va : 1) : va;
+    g_trafDetail = (vtm > 0) ? 2 : vt;
+    g_cdDebug = (ed && ed[0] == '1') ? 1 : 0;
+    if (g_aiDetail > 0 || g_trafDetail > 0 || g_cdDebug) {
+        printf("[NFSU2 CAR_DETAIL] enabled: ai=%d(max=%d,lodPx=%d) traffic=%d(max=%d) debug=%d\n",
+               g_aiDetail, g_aiMaxModels, g_aiLodPx, g_trafDetail, g_trafMaxModels, g_cdDebug);
+    }
+}
+
+/* Classify CarRenderInfo* via the CarRenderConn doubly-linked list at 0x00890080.
+ * Returns: 0 = player or unknown (NEVER reduce), 1 = AI racer, 2 = Traffic. */
+static int cdClassifyCar(uint32_t carRenderInfo, int fromTrafficRenderer) {
+    /* Fail-safe: only apply during In-Game/Racing (GameFlowState == 6) and while driving. */
+    const uint32_t flow = *(const uint32_t*)ADDR(0x008654A4u);
+    if (flow != 6u || !nfsGuestDriving()) return 0;
+
+    const uint32_t head = 0x00890080u;
+    uint32_t node = *(const uint32_t*)ADDR(head);
+    uint32_t matched = 0;
+    for (int i = 0; i < 64 && aiValidGuest(node) && node != head; ++i) {
+        if (*(const uint32_t*)ADDR(node + 0x554u) == carRenderInfo) {
+            matched = node;
+            break;
+        }
+        node = *(const uint32_t*)ADDR(node);
+    }
+    if (!matched) {
+        if (fromTrafficRenderer) return 2;
+        return 0; /* fail-safe */
+    }
+
+    const uint32_t pTypeInfo = *(const uint32_t*)ADDR(matched + 0x14u);
+    const uint32_t typeId = aiValidGuest(pTypeInfo) ? *(const uint32_t*)ADDR(pTypeInfo + 0x4u) : 0xFFFFFFFFu;
+    const uint32_t p18 = *(const uint32_t*)ADDR(matched + 0x18u); /* Player*/
+    const uint32_t p1c = *(const uint32_t*)ADDR(matched + 0x1Cu); /* Car / PhysicsMover link */
+    const uint32_t p1 = *(const uint32_t*)ADDR(0x008900B4u);
+    const uint32_t p2 = *(const uint32_t*)ADDR(0x008900B8u);
+
+    /* Never touch Player 1 or Player 2 car! */
+    if (aiValidGuest(p18) && ((p1 && p18 == p1) || (p2 && p18 == p2))) {
+        return 0;
+    }
+
+    /* Check DriverClass if p1c points to a valid Car object. */
+    uint32_t cls1c = 0;
+    if (aiValidGuest(p1c)) {
+        cls1c = *(const uint32_t*)ADDR(p1c + 0x24u);
+    }
+
+    if (g_cdDebug) {
+        static uint32_t seenRace[16]; static int seenRaceN = 0;
+        static uint32_t seenTraf[6];  static int seenTrafN = 0;
+        if (!fromTrafficRenderer) {
+            int found = 0;
+            for (int k = 0; k < seenRaceN; ++k) if (seenRace[k] == matched) { found = 1; break; }
+            if (!found && seenRaceN < 16) {
+                seenRace[seenRaceN++] = matched;
+                const uint32_t ri2d44 = aiValidGuest(carRenderInfo) ? *(const uint32_t*)ADDR(carRenderInfo + 0x2D44u) : 0u;
+                const uint32_t p18_04 = aiValidGuest(p18) ? *(const uint32_t*)ADDR(p18 + 0x04u) : 0u;
+                const uint32_t p18_18 = aiValidGuest(p18) ? *(const uint32_t*)ADDR(p18 + 0x18u) : 0u;
+                const uint32_t p1c_04 = aiValidGuest(p1c) ? *(const uint32_t*)ADDR(p1c + 0x04u) : 0u;
+                const uint32_t p1c_10 = aiValidGuest(p1c) ? *(const uint32_t*)ADDR(p1c + 0x10u) : 0u;
+                printf("[NFSU2 CAR_DETAIL] dbg race[%d]: conn=0x%08x ri=0x%08x typeId=%u p18=0x%08x(04=%x,18=%x) p1=0x%08x p2=0x%08x p1c=0x%08x(04=%x,10=%x,24=%u) ri2d44=0x%08x\n",
+                       seenRaceN - 1, matched, carRenderInfo, typeId, p18, p18_04, p18_18, p1, p2, p1c, p1c_04, p1c_10, cls1c, ri2d44);
+            }
+        } else {
+            int found = 0;
+            for (int k = 0; k < seenTrafN; ++k) if (seenTraf[k] == matched) { found = 1; break; }
+            if (!found && seenTrafN < 6) {
+                seenTraf[seenTrafN++] = matched;
+                printf("[NFSU2 CAR_DETAIL] dbg traf[%d]: conn=0x%08x ri=0x%08x typeId=%u\n",
+                       seenTrafN - 1, matched, carRenderInfo, typeId);
+            }
+        }
+    }
+
+    if (cls1c == 1u) return 0; /* human player */
+    if (fromTrafficRenderer || typeId == 3u || cls1c == 4u) return 2; /* Traffic */
+    if (cls1c == 2u || cls1c == 3u) return 1; /* Drag / Race AI */
+    /* Verified on R36H: Player 1/2 always matched p18 == p1/p2 above.
+     * Both Outrun/free-roam AI racers (p18=0, p1c=0) and URL/Circuit AI racers (p18=0, p1c!=0)
+     * have typeId == 2 and p18 == 0 when flow == 6. */
+    if (p1 && typeId == 2u && p18 != p1 && (!p2 || p18 != p2)) return 1;
+    if (aiValidGuest(p18) && p1 && p18 != p1 && (!p2 || p18 != p2)) return 1;
+    return 0; /* fail-safe: treat unknown as player */
+}
+
+static void cdMaybeLog(void) {
+    const uint32_t frame = getD3D9PresentCount();
+    if (frame != g_stCdLogFrame && frame > 0u && (frame % 300u) == 0u &&
+        (g_stCdAiCars || g_stCdTrafCars || g_stCdPlayerCars)) {
+        g_stCdLogFrame = frame;
+        printf("[NFSU2 CAR_DETAIL] cfg(ai=%d,traf=%d) cars(plr=%u,ai=%u,traf=%u) models(kept=%u,skip=%u)\n",
+               g_aiDetail, g_trafDetail, g_stCdPlayerCars, g_stCdAiCars, g_stCdTrafCars,
+               g_stCdKeptModels, g_stCdSkippedModels);
+        g_stCdPlayerCars = g_stCdAiCars = g_stCdTrafCars = g_stCdKeptModels = g_stCdSkippedModels = 0;
+    }
+}
+
+int nfs_car_detail_active(void) { return g_curCarDetail; }
+
+/* Called from native_scene.c modelSubmit() when g_curCarDetail > 0.
+ * Returns 1 to skip submitting this model, 0 to draw it (possibly with modified *flags). */
+int nfs_car_detail_filter_model(uint32_t model, uint32_t* flags, uint32_t solidCount) {
+    const int d = g_curCarDetail;
+    if (d <= 0) return 0;
+
+    const int idx = g_curCarModelIdx++;
+    const uint32_t hash = *(const uint32_t*)ADDR(model + 0x8u);
+
+    if (g_cdDebug && idx < 32) {
+        static int dbgTrafCount = 0;
+        static int dbgAiSeenCar = 0;
+        static uint32_t dbgAiHashes[32];
+        static int dbgAiHashN = 0;
+        if (g_curCarIsTraffic) {
+            if (dbgTrafCount < 20) {
+                ++dbgTrafCount;
+                printf("[NFSU2 CAR_DETAIL]   model traf=1 d=%d idx=%d hash=0x%08x flags=0x%08x solids=%u\n",
+                       d, idx, hash, *flags, solidCount);
+            }
+        } else if (dbgAiSeenCar < 40) {
+            int seen = 0;
+            for (int k = 0; k < dbgAiHashN; ++k) if (dbgAiHashes[k] == hash) { seen = 1; break; }
+            if (!seen && dbgAiHashN < 32) {
+                dbgAiHashes[dbgAiHashN++] = hash;
+                ++dbgAiSeenCar;
+                printf("[NFSU2 CAR_DETAIL]   model traf=0 d=%d idx=%d hash=0x%08x flags=0x%08x solids=%u\n",
+                       d, idx, hash, *flags, solidCount);
+            }
+        }
+    }
+
+    /* Level 1+: strip headlight/lighting flag (0x200) */
+    if (d >= 1) {
+        *flags &= ~0x200u;
+    }
+
+    /* Direct user-configured maxModels override (NFSU2_AI_MAX_MODELS / NFSU2_TRAFFIC_MAX_MODELS). */
+    const int customMax = g_curCarIsTraffic ? g_trafMaxModels : g_aiMaxModels;
+    if (customMax > 0) {
+        if (idx >= customMax) {
+            ++g_stCdSkippedModels;
+            return 1;
+        }
+        ++g_stCdKeptModels;
+        return 0;
+    }
+
+    /* Level 3 (Body Only / No Wheels):
+     *   - Traffic: idx=0 is the full body shell (wheels are idx>=1).
+     *   - AI Racers: at close range (LOD A), idx=0 is BASE/roof pillars/interior and
+     *     the exterior body panels (BODY, bumpers, hood) follow at idx=1..4; keeping
+     *     idx < 5 shows the complete body shell at BOTH near and far distances while
+     *     skipping wheels, calipers, spoilers, decals, and extra sub-parts (~80% cut). */
+    if (d >= 3) {
+        const int maxModels = g_curCarIsTraffic ? 1 : 9;
+        if (idx >= maxModels) {
+            ++g_stCdSkippedModels;
+            return 1;
+        }
+        ++g_stCdKeptModels;
+        return 0;
+    }
+
+    /* Level 2 (Low LOD + Wheels / No Extras): keep core body + skirts + all 4 wheels while skipping
+     * extra cosmetic attachments/lights/decals/spoilers/neon. */
+    if (d >= 2) {
+        const int maxModels = g_curCarIsTraffic ? 6 : 14;
+        if (idx >= maxModels) {
+            ++g_stCdSkippedModels;
+            return 1;
+        }
+    }
+
+    ++g_stCdKeptModels;
+    return 0;
+}
+
+static void cdRunCarRender(int fromTraffic) {
+    cdInit();
+    if (g_aiDetail == 0 && g_trafDetail == 0 && !g_cdDebug) {
+        if (fromTraffic) sub_00616060_orig();
+        else sub_00620860_orig();
+        return;
+    }
+
+    cdMaybeLog();
+    const int cls = cdClassifyCar(g_ecx, fromTraffic);
+    int level = 0;
+    if (cls == 0) {
+        ++g_stCdPlayerCars;
+    } else if (cls == 1) {
+        ++g_stCdAiCars;
+        level = g_aiDetail;
+    } else {
+        ++g_stCdTrafCars;
+        level = g_trafDetail;
+    }
+
+    if (level <= 0) {
+        if (fromTraffic) sub_00616060_orig();
+        else sub_00620860_orig();
+        return;
+    }
+
+    const uint32_t origShadow  = *(const uint32_t*)ADDR(0x00870CC0u);
+    const uint32_t origEnvMap  = *(const uint32_t*)ADDR(0x00870CB8u);
+    const uint32_t origLight   = *(const uint32_t*)ADDR(0x00870CC8u);
+    const uint32_t origHeadlt  = *(const uint32_t*)ADDR(0x00870CC4u);
+    const uint32_t origCarLod  = *(const uint32_t*)ADDR(0x00870CF8u);
+
+    const int prevDetail = g_curCarDetail;
+    const int prevTraf   = g_curCarIsTraffic;
+    const int prevIdx    = g_curCarModelIdx;
+    const int prevBody   = g_curCarKeptBody;
+
+    g_curCarDetail    = level;
+    g_curCarIsTraffic = (cls == 2);
+    g_curCarModelIdx  = 0;
+    g_curCarKeptBody  = 0;
+
+    if (level >= 1) {
+        *(uint32_t*)ADDR(0x00870CC0u) = 0u; /* g_CarShadowEnable */
+        *(uint32_t*)ADDR(0x00870CB8u) = 0u; /* g_CarEnvironmentMapEnable */
+        *(uint32_t*)ADDR(0x00870CC8u) = 0u; /* g_CarLightingEnable */
+    }
+    if (level >= 2) {
+        *(uint32_t*)ADDR(0x00870CC4u) = 0u; /* g_CarHeadlightEnable */
+        *(uint32_t*)ADDR(0x00870CF8u) = 0u; /* g_CarLodLevel (lowest) */
+    }
+
+    if (fromTraffic) sub_00616060_orig();
+    else sub_00620860_orig();
+
+    *(uint32_t*)ADDR(0x00870CC0u) = origShadow;
+    *(uint32_t*)ADDR(0x00870CB8u) = origEnvMap;
+    *(uint32_t*)ADDR(0x00870CC8u) = origLight;
+    *(uint32_t*)ADDR(0x00870CC4u) = origHeadlt;
+    *(uint32_t*)ADDR(0x00870CF8u) = origCarLod;
+
+    g_curCarDetail    = prevDetail;
+    g_curCarIsTraffic = prevTraf;
+    g_curCarModelIdx  = prevIdx;
+    g_curCarKeptBody  = prevBody;
+}
+
+void sub_00620860(void) { cdRunCarRender(0); }
+void sub_00616060(void) { cdRunCarRender(1); }
+
+/* Clamp eView::GetPixelSize for AI Racers when NFSU2_AI_LOD_PX > 0 so sub_00620860
+ * selects the car's own far-LOD low-poly mesh (complete body + all 4 wheels) at any distance. */
+void sub_0048AC80(void) {
+    sub_0048AC80_orig();
+    if (g_aiLodPx > 0 && g_curCarDetail > 0 && !g_curCarIsTraffic && (int32_t)g_eax > g_aiLodPx) {
+        g_eax = (uint32_t)g_aiLodPx;
+    }
+}
 #else
 int nfs_distant_ai_rate(void) { return 0; }
+int nfs_car_detail_active(void) { return 0; }
+int nfs_car_detail_filter_model(uint32_t model, uint32_t* flags, uint32_t solidCount) {
+    (void)model; (void)flags; (void)solidCount; return 0;
+}
 #endif

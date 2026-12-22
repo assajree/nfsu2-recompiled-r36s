@@ -174,6 +174,10 @@ echo 0 | sudo tee /sys/class/vtconsole/vtcon1/bind > /dev/null 2>&1 || true
 #   NFSU2_PARTICLES=0           # override g_ParticleSystemEnable (0 or 1; unset = use profile default)
 #   NFSU2_DISTANT_AI_RATE=2     # distant AI car physics/controller divider: 0 off (default), 2..4 = 1/N rate
 #   NFSU2_DISTANT_AI_DIST=45    # metres from player car beyond which distant AI throttling applies
+#   NFSU2_AI_CAR_DETAIL=0       # AI racer car detail reduction (0..3; player car unaffected)
+#   NFSU2_TRAFFIC_DETAIL=0      # traffic car detail reduction (0..3; player car unaffected)
+#   NFSU2_AI_MAX_MODELS=0       # direct AI racer part limit (0=off, 1..28; overrides DETAIL)
+#   NFSU2_TRAFFIC_MAX_MODELS=0  # direct traffic car part limit (0=off, 1..6; overrides DETAIL)
 # Display (the game adapts to the handheld's own screen; nothing to set on a 640x480 R36S):
 #   NFSU2_ASPECT=auto           # auto: widescreen on 16:9 etc. panels, 4:3 with bars on narrower ones
 #                               # 4:3: always 4:3 (black bars on the sides of a wide screen)
@@ -203,6 +207,10 @@ NFSU2_CROWD=""
 NFSU2_PARTICLES=""
 NFSU2_DISTANT_AI_RATE=""
 NFSU2_DISTANT_AI_DIST=""
+NFSU2_AI_CAR_DETAIL=0
+NFSU2_TRAFFIC_DETAIL=0
+NFSU2_AI_MAX_MODELS=0
+NFSU2_TRAFFIC_MAX_MODELS=0
 [ -f "$GAMEDIR/nfsu2.cfg" ] && . "$GAMEDIR/nfsu2.cfg"
 case "$NFSU2_GRAPHICS" in
   potato_1)
@@ -228,7 +236,11 @@ case "$NFSU2_GRAPHICS" in
 esac
 [ -z "$NFSU2_DISTANT_AI_RATE" ] && NFSU2_DISTANT_AI_RATE=0
 [ -z "$NFSU2_DISTANT_AI_DIST" ] && NFSU2_DISTANT_AI_DIST=45
-export NFSU2_POTATO NFSU2_DRAW_DIST NFSU2_DRAW_BUDGET NFSU2_LANG NFSU2_HALF_REFLECT NFSU2_DISTANT_AI_RATE NFSU2_DISTANT_AI_DIST
+[ -z "$NFSU2_AI_CAR_DETAIL" ] && NFSU2_AI_CAR_DETAIL=0
+[ -z "$NFSU2_TRAFFIC_DETAIL" ] && NFSU2_TRAFFIC_DETAIL=0
+[ -z "$NFSU2_AI_MAX_MODELS" ] && NFSU2_AI_MAX_MODELS=0
+[ -z "$NFSU2_TRAFFIC_MAX_MODELS" ] && NFSU2_TRAFFIC_MAX_MODELS=0
+export NFSU2_POTATO NFSU2_DRAW_DIST NFSU2_DRAW_BUDGET NFSU2_LANG NFSU2_HALF_REFLECT NFSU2_DISTANT_AI_RATE NFSU2_DISTANT_AI_DIST NFSU2_AI_CAR_DETAIL NFSU2_TRAFFIC_DETAIL NFSU2_AI_MAX_MODELS NFSU2_TRAFFIC_MAX_MODELS NFSU2_AI_LOD_PX
 for v in NFSU2_ASPECT NFSU2_RENDER_SCALE NFSU2_RENDER NFSU2_SCREEN NFSU2_ROTATE NFSU2_SHOW_FPS NFSU2_CROWD NFSU2_PARTICLES NFSU2_SUBTITLES NFSU2_SKIP_INTRO NFSU2_ATTRACT_MODE NFSU2_DEBUG_CAMERA; do
   eval "[ -n \"\${$v:-}\" ] && export $v"
 done
