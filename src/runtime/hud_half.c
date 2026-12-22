@@ -787,11 +787,11 @@ static void partApplyPreset(const char* p) {
     if (strcmp(p, "off") == 0) {
         g_partForceEnable = 0; g_partDensity = 0; g_partMaxFrame = 0; g_partMaxQuads = 0; g_partRain = 0; g_partMaxPrio = 0; g_partAlwaysOn = 0;
     } else if (strcmp(p, "low") == 0) {
-        g_partForceEnable = 1; g_partDensity = 35; g_partMaxFrame = 8; g_partMaxQuads = 24; g_partRain = 0; g_partMaxPrio = 2; g_partAlwaysOn = 1;
+        g_partForceEnable = 1; g_partDensity = 35; g_partMaxFrame = 8; g_partMaxQuads = 0; g_partRain = 0; g_partMaxPrio = 2; g_partAlwaysOn = 1;
     } else if (strcmp(p, "medium") == 0) {
-        g_partForceEnable = 1; g_partDensity = 60; g_partMaxFrame = 16; g_partMaxQuads = 48; g_partRain = 0; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+        g_partForceEnable = 1; g_partDensity = 60; g_partMaxFrame = 16; g_partMaxQuads = 0; g_partRain = 0; g_partMaxPrio = 3; g_partAlwaysOn = 1;
     } else if (strcmp(p, "high") == 0) {
-        g_partForceEnable = 1; g_partDensity = 80; g_partMaxFrame = 32; g_partMaxQuads = 80; g_partRain = 1; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+        g_partForceEnable = 1; g_partDensity = 80; g_partMaxFrame = 32; g_partMaxQuads = 0; g_partRain = 1; g_partMaxPrio = 3; g_partAlwaysOn = 1;
     } else if (strcmp(p, "full") == 0) {
         g_partForceEnable = 1; g_partDensity = 100; g_partMaxFrame = 0; g_partMaxQuads = 0; g_partRain = 1; g_partMaxPrio = 3; g_partAlwaysOn = 1;
     }
