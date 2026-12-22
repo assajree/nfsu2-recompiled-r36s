@@ -45,6 +45,7 @@ extern int nfs_frustum_direct(uint32_t self, uint32_t A, uint32_t B, uint32_t Mx
 extern void sub_00490560(void);   /* texture swaps on */
 extern void sub_00488DD0(void);   /* texture swaps off */
 extern uint32_t getD3D9PresentCount(void);
+extern float nfs_effective_draw_dist(void);
 #define M8(a) (*(uint8_t*)ADDR(a))
 #define M16(a) (*(uint16_t*)ADDR(a))
 #define M32(a) (*(uint32_t*)ADDR(a))
@@ -56,9 +57,39 @@ static inline int mode(void) {
     return g_mode;
 }
 static int g_potato = -1;
+static float g_potato_near_override = -2.0f;  /* -2 uninit, -1 auto (0.60 * effDist), >=0 env override */
+static float g_potato_near_dist = 80.0f;
 static inline int potatoLevel(void) {
-    if (g_potato < 0) { const char* e = getenv("NFSU2_POTATO"); g_potato = e ? atoi(e) : 0; if (g_potato < 0) g_potato = 0; if (g_potato > 3) g_potato = 3; }
+    if (g_potato < 0) {
+        const char* e = getenv("NFSU2_POTATO");
+        g_potato = e ? atoi(e) : 0;
+        if (g_potato < 0) g_potato = 0;
+        if (g_potato > 3) g_potato = 3;
+    }
     return g_potato;
+}
+static inline void updatePotatoNearDist(int potato) {
+    if (potato <= 0) return;
+    if (g_potato_near_override < -1.5f) {
+        const char* e = getenv("NFSU2_POTATO_NEAR_DIST");
+        if (e && e[0]) {
+            const float v = (float)atof(e);
+            g_potato_near_override = v >= 0.0f ? v : -1.0f;
+        } else {
+            g_potato_near_override = -1.0f;
+        }
+    }
+    if (g_potato_near_override >= 0.0f) {
+        g_potato_near_dist = g_potato_near_override;
+        return;
+    }
+    const float eff = nfs_effective_draw_dist();
+    if (eff > 0.0f) {
+        g_potato_near_dist = eff * 0.60f;
+    } else {
+        static const float kFallback[4] = {0.0f, 80.0f, 55.0f, 35.0f};
+        g_potato_near_dist = kFallback[potato];
+    }
 }
 /* NFSU2_SCENE_TIMING=1: time per call of sub_005C5600 and sub_005D6700 (callees included), lifted or native,
  * with the generic timer; printed every 600 frames ([NFSU2 SCENE] timing) */
@@ -362,7 +393,7 @@ static void modelEntry(void) {
 static int capWalk = 0;
 static uint32_t walkList[CAP_MAX][4]; static int walkN;
 /* sub_005D6220(view, pos, rad): apparent pixel size of a bounding sphere */
-static int32_t pixelSize(uint32_t view, uint32_t pos, float rad) {
+static int32_t pixelSize(uint32_t view, uint32_t pos, float rad, double* outD2) {
     const double r = (double)rad;
     const double dx = (double)MF(pos)     - (double)MF(view + 0x60);
     const double dy = (double)MF(pos + 4) - (double)MF(view + 0x64);
@@ -372,6 +403,7 @@ static int32_t pixelSize(uint32_t view, uint32_t pos, float rad) {
     dot += dx * (double)MF(view + 0x70);
     if (-r > dot) return 0;
     const double d2 = (dx * dx + dz * dz) + dy * dy;
+    if (outD2) *outD2 = d2;
     const float dist = (float)(sqrt(d2) - r);
     double s = (double)MF(view + 0x80);
     if ((double)dist > r) {
@@ -398,10 +430,11 @@ static int sceneObject(uint32_t self, uint32_t objIdx, uint32_t view, uint32_t v
         if (!vis) return 1;
     }
     const float rad = (float)(6.0 + (double)MF(info + 0x3C));
-    const int32_t pix = pixelSize(view, obj + 0x20, rad);
+    double d2 = 0.0;
+    const int potato = potatoLevel();
+    const int32_t pix = pixelSize(view, obj + 0x20, rad, potato > 0 ? &d2 : NULL);
     if (pix <= 1) return 1;
     const uint32_t vflags = M32(view + 0x44);
-    const int potato = potatoLevel();
     if (potato >= 3 && (vflags & 0x1800u) && M32(0x00870CB8u) == 0u) return 1;
     uint32_t model = 0;
     if (vflags & 0x1800u) {
@@ -416,8 +449,14 @@ static int sceneObject(uint32_t self, uint32_t objIdx, uint32_t view, uint32_t v
     } else if (potato > 0) {
         static const int32_t minPix[4] = {0x11, 24, 30, 36};
         if (pix < minPix[potato]) return 1;
-        model = M32(info + 0x38);
-        if (!model) model = M32(info + 0x34);
+        const double nearD = (double)g_potato_near_dist + (double)rad;
+        if (d2 <= nearD * nearD) {
+            model = M32(info + 0x34);
+            if (!model) model = M32(info + 0x38);
+        } else {
+            model = M32(info + 0x38);
+            if (!model) model = M32(info + 0x34);
+        }
     } else {
         if (pix < 0x11) return 1;
         const uint32_t m0 = M32(info + 0x30);
@@ -521,6 +560,7 @@ void sub_005D62C0(void) {
 }
 #define WALK_MAX 256
 static void sceneWalk(uint32_t self, uint32_t view, int dry) {
+    updatePotatoNearDist(potatoLevel());
     uint32_t node[WALK_MAX]; uint8_t vis[WALK_MAX];
     int n = 1;
     node[0] = M32(self + 0x28); vis[0] = 1;

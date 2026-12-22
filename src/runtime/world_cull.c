@@ -1743,14 +1743,14 @@ void sub_005CF150(void) {
     if (curFrame != lastBudgetFrame) {
         if (lastBudgetFrame != 0xffffffffu && drawBudget > 0 && effDist > 0.0f) {
             const float maxDist = drawDist > 0.0f ? drawDist : 200.0f;
-            const float minDist = 45.0f < maxDist ? 45.0f : maxDist;
+            const float minDist = 80.0f < maxDist ? 80.0f : maxDist;
             const uint32_t hi = (uint32_t)((float)drawBudget * 1.10f);
             const uint32_t lo = (uint32_t)((float)drawBudget * 0.90f);
             if (frameKept > hi) {
-                effDist *= 0.94f;
+                effDist *= 0.985f;
                 if (effDist < minDist) effDist = minDist;
             } else if (frameKept < lo) {
-                effDist *= 1.03f;
+                effDist *= 1.01f;
                 if (effDist > maxDist) effDist = maxDist;
             }
         }
