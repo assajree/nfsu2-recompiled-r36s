@@ -11,6 +11,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Improved
 
 ### Fixed
+
+## [1.1.0] - 2026-12-22
+
+### Added
+- Configurable Player Car LOD (`NFSU2_PLAYER_LOD_PX`) and AI Car LOD clamping (`NFSU2_AI_LOD_PX`), plus direct model-part caps (`NFSU2_AI_MAX_MODELS`, `NFSU2_TRAFFIC_MAX_MODELS`) and non-player car detail reduction (`NFSU2_AI_CAR_DETAIL`, `NFSU2_TRAFFIC_DETAIL`).
+- In-game `Select+X` combined LOD hotkey with OSD toast feedback.
+- Handheld TUI tools package (`NFSU2_Graphics.sh`, `NFSU2_Thai.sh`, `NFSU2_Controls.sh`) and modular Python patchers.
+
+### Improved
+- Linked Potato Mode building LOD to fog distance with smoother dynamic auto-scaling.
+- Updated `hud_half`, `sdl_gamepad`, launcher (`NFSU2.sh`), and `nfsu2.cfg` defaults for R36S/R36H.
+
+### Fixed
+- Filled culled horizon gaps using the active fog color on `Clear`.
 - Fixed missing player headlight cones and broken or streaky road reflections on R36S/R36H.
 - Kept trees, foliage, headlight cones, and road reflections sharp in Potato Mode (32px/8px texture settings).
 
