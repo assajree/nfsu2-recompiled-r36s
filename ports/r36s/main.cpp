@@ -33,6 +33,8 @@ extern "C" int __llvm_profile_write_file(void) __attribute__((weak));  // clang 
 
 extern uint32_t g_nfsScreenRotation;  // d3d9_gles.cpp
 bool toggleD3D9FpsCounter();           // d3d9_gles.cpp
+void showD3D9OsdToast(const char* msg, int durationMs);  // d3d9_gles.cpp
+extern "C" int nfs_cycle_player_lod_px(void);            // hud_half.c
 
 namespace {
 
@@ -177,6 +179,16 @@ static bool selectHandleButton(uint8_t button, bool down) {
         g_select.combo = true;
         if (g_select.sent) { selectSend(false); g_select.sent = false; }
         toggleD3D9FpsCounter();
+        return true;
+    }
+    if (button == SDL_CONTROLLER_BUTTON_Y) {           // Select + physical X (Top / b2 on R36H): cycle Player Car LOD
+        g_select.combo = true;
+        if (g_select.sent) { selectSend(false); g_select.sent = false; }
+        const int px = nfs_cycle_player_lod_px();
+        char msg[48];
+        if (px > 0) std::snprintf(msg, sizeof msg, "CAR LOD: %dpx", px);
+        else std::snprintf(msg, sizeof msg, "CAR LOD: FULL");
+        showD3D9OsdToast(msg, 2000);
         return true;
     }
     if (button == SDL_CONTROLLER_BUTTON_START) {       // Select + Start: quit

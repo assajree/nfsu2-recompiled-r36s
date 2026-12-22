@@ -1832,6 +1832,27 @@ void drawFpsCounter(int fbW, int fbH, GLuint fbo) {
     overlayText(verts, 10, 24, text2, 0xE0E0E0FFu, 0.75f);
     submitOverlay(verts, fbW, fbH, fbo, virtW);
 }
+
+// Temporary OSD toast notification (e.g. Select + X Player LOD toggle).
+std::mutex g_osdToastMtx;
+char g_osdToastText[64] = "";
+std::chrono::steady_clock::time_point g_osdToastUntil{};
+void drawOsdToast(int fbW, int fbH, GLuint fbo) {
+    char msg[64];
+    {
+        std::lock_guard<std::mutex> lk(g_osdToastMtx);
+        if (!g_osdToastText[0] || std::chrono::steady_clock::now() >= g_osdToastUntil) return;
+        std::snprintf(msg, sizeof msg, "%s", g_osdToastText);
+    }
+    const float virtW = 480.0f * static_cast<float>(fbW) / static_cast<float>(fbH);
+    std::vector<OverlayVertex> verts;
+    verts.reserve(192);
+    const float w = overlayTextWidth(msg) + 12.0f;
+    const float y = g_fpsOverlay.load(std::memory_order_relaxed) ? 44.0f : 6.0f;
+    overlayQuad(verts, 6, y, 6 + w, y + 20, 0x000000C0u);
+    overlayText(verts, 12, y + 3, msg, 0x40FFFFFFu);
+    submitOverlay(verts, fbW, fbH, fbo, virtW);
+}
 }  // namespace
 
 static std::atomic<uint32_t> g_d3d9PresentCount{0};
@@ -2007,6 +2028,23 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
         m_currentProgram = nullptr;
         for (bool& e : m_attribEnabled) e = false;
         m_fboDirty = true;
+    }
+    {
+        bool showToast = false;
+        {
+            std::lock_guard<std::mutex> lk(d3d9_gles::g_osdToastMtx);
+            showToast = d3d9_gles::g_osdToastText[0] &&
+                        std::chrono::steady_clock::now() < d3d9_gles::g_osdToastUntil;
+        }
+        if (showToast) {
+            bindDefaultVao();
+            const UINT w = m_presentParams.BackBufferWidth ? m_presentParams.BackBufferWidth : 640;
+            const UINT h = m_presentParams.BackBufferHeight ? m_presentParams.BackBufferHeight : 480;
+            drawOsdToast(static_cast<int>(w), static_cast<int>(h), m_bbFbo);
+            m_currentProgram = nullptr;
+            for (bool& e : m_attribEnabled) e = false;
+            m_fboDirty = true;
+        }
     }
     // Diagnostics only (never used for rendering): the game's detected performance level and the
     // graphics options it derived (see HANDOVER section 6.6).
@@ -3839,6 +3877,14 @@ bool toggleD3D9FpsCounter() {
     d3d9_gles::g_fpsOverlay = on;
     std::printf("[NFSU2] Frame counter %s\n", on ? "on" : "off");
     return on;
+}
+
+// Show a brief OSD toast message (e.g. Select + X Player LOD toggle).
+void showD3D9OsdToast(const char* msg, int durationMs) {
+    if (!msg) return;
+    std::lock_guard<std::mutex> lk(d3d9_gles::g_osdToastMtx);
+    std::snprintf(d3d9_gles::g_osdToastText, sizeof d3d9_gles::g_osdToastText, "%s", msg);
+    d3d9_gles::g_osdToastUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(durationMs);
 }
 
 // Bridge (d3d9_render_thread.inc): a DXT level decoded by a worker thread, uploaded without LockRect/UnlockRect.

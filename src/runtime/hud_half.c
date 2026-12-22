@@ -393,7 +393,8 @@ extern void sub_00616060_orig(void);
 extern void sub_0048AC80_orig(void);
 
 static int g_aiDetail = -1, g_trafDetail = -1, g_cdDebug = -1;
-static int g_aiMaxModels = 0, g_trafMaxModels = 0, g_aiLodPx = 0;
+static int g_aiMaxModels = 0, g_trafMaxModels = 0, g_aiLodPx = 0, g_playerLodPx = 0;
+static int g_inPlayerCarRender = 0;
 static int g_curCarDetail = 0;       /* 0..3 for the car currently being rendered */
 static int g_curCarIsTraffic = 0;    /* 0 = AI Racer, 1 = Traffic */
 static int g_curCarModelIdx = 0;     /* sub_005C5600 call counter within current car render */
@@ -408,12 +409,14 @@ static void cdInit(void) {
     const char* eam = getenv("NFSU2_AI_MAX_MODELS");
     const char* etm = getenv("NFSU2_TRAFFIC_MAX_MODELS");
     const char* elp = getenv("NFSU2_AI_LOD_PX");
+    const char* epp = getenv("NFSU2_PLAYER_LOD_PX");
     const char* ed = getenv("NFSU2_CAR_DETAIL_DEBUG");
     int va = (ea && *ea) ? atoi(ea) : 0;
     int vt = (et && *et) ? atoi(et) : 0;
     int vam = (eam && *eam) ? atoi(eam) : 0;
     int vtm = (etm && *etm) ? atoi(etm) : 0;
     int vlp = (elp && *elp) ? atoi(elp) : 0;
+    int vpp = (epp && *epp) ? atoi(epp) : 0;
     if (va < 0) va = 0;
     if (va > 3) va = 3;
     if (vt < 0) vt = 0;
@@ -424,15 +427,18 @@ static void cdInit(void) {
     if (vtm > 64) vtm = 64;
     if (vlp < 0) vlp = 0;
     if (vlp > 400) vlp = 400;
+    if (vpp < 0) vpp = 0;
+    if (vpp > 400) vpp = 400;
     g_aiMaxModels = vam;
     g_trafMaxModels = vtm;
     g_aiLodPx = vlp;
+    g_playerLodPx = vpp;
     g_aiDetail = (vam > 0 || vlp > 0) ? (va > 0 ? va : 1) : va;
     g_trafDetail = (vtm > 0) ? 2 : vt;
     g_cdDebug = (ed && ed[0] == '1') ? 1 : 0;
-    if (g_aiDetail > 0 || g_trafDetail > 0 || g_cdDebug) {
-        printf("[NFSU2 CAR_DETAIL] enabled: ai=%d(max=%d,lodPx=%d) traffic=%d(max=%d) debug=%d\n",
-               g_aiDetail, g_aiMaxModels, g_aiLodPx, g_trafDetail, g_trafMaxModels, g_cdDebug);
+    if (g_aiDetail > 0 || g_trafDetail > 0 || g_playerLodPx > 0 || g_cdDebug) {
+        printf("[NFSU2 CAR_DETAIL] enabled: plrLodPx=%d ai=%d(max=%d,lodPx=%d) traffic=%d(max=%d) debug=%d\n",
+               g_playerLodPx, g_aiDetail, g_aiMaxModels, g_aiLodPx, g_trafDetail, g_trafMaxModels, g_cdDebug);
     }
 }
 
@@ -608,7 +614,7 @@ int nfs_car_detail_filter_model(uint32_t model, uint32_t* flags, uint32_t solidC
 
 static void cdRunCarRender(int fromTraffic) {
     cdInit();
-    if (g_aiDetail == 0 && g_trafDetail == 0 && !g_cdDebug) {
+    if (g_aiDetail == 0 && g_trafDetail == 0 && g_playerLodPx == 0 && !g_cdDebug) {
         if (fromTraffic) sub_00616060_orig();
         else sub_00620860_orig();
         return;
@@ -619,6 +625,14 @@ static void cdRunCarRender(int fromTraffic) {
     int level = 0;
     if (cls == 0) {
         ++g_stCdPlayerCars;
+        if (!fromTraffic && g_playerLodPx > 0 &&
+            *(const uint32_t*)ADDR(0x008654A4u) == 6u && nfsGuestDriving()) {
+            const int prevPlr = g_inPlayerCarRender;
+            g_inPlayerCarRender = 1;
+            sub_00620860_orig();
+            g_inPlayerCarRender = prevPlr;
+            return;
+        }
     } else if (cls == 1) {
         ++g_stCdAiCars;
         level = g_aiDetail;
@@ -677,12 +691,29 @@ static void cdRunCarRender(int fromTraffic) {
 void sub_00620860(void) { cdRunCarRender(0); }
 void sub_00616060(void) { cdRunCarRender(1); }
 
-/* Clamp eView::GetPixelSize for AI Racers when NFSU2_AI_LOD_PX > 0 so sub_00620860
- * selects the car's own far-LOD low-poly mesh (complete body + all 4 wheels) at any distance. */
+/* Cycle BOTH Player Car LOD and AI Racer LOD pixel clamp at runtime (Select + X hotkey on R36H).
+ * Order: 0 (FULL) -> 60 -> 30 -> 15 -> 0 (FULL). Returns the new value. */
+int nfs_cycle_player_lod_px(void) {
+    cdInit();
+    int cur = __atomic_load_n(&g_playerLodPx, __ATOMIC_RELAXED);
+    int next = (cur == 0) ? 60 : (cur == 60) ? 30 : (cur == 30) ? 15 : 0;
+    __atomic_store_n(&g_playerLodPx, next, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_aiLodPx, next, __ATOMIC_RELAXED);
+    if (next > 0 && g_aiDetail == 0) g_aiDetail = 1;
+    printf("[NFSU2 CAR_DETAIL] player+ai LOD toggled: %s (%d px)\n", next ? "CLAMP" : "FULL", next);
+    return next;
+}
+
+/* Clamp eView::GetPixelSize for Player/AI cars when NFSU2_PLAYER_LOD_PX / NFSU2_AI_LOD_PX > 0
+ * so sub_00620860 selects the car's own low-poly LOD mesh (complete body + all 4 wheels). */
 void sub_0048AC80(void) {
     sub_0048AC80_orig();
-    if (g_aiLodPx > 0 && g_curCarDetail > 0 && !g_curCarIsTraffic && (int32_t)g_eax > g_aiLodPx) {
-        g_eax = (uint32_t)g_aiLodPx;
+    const int plrPx = __atomic_load_n(&g_playerLodPx, __ATOMIC_RELAXED);
+    const int aiPx = __atomic_load_n(&g_aiLodPx, __ATOMIC_RELAXED);
+    if (g_inPlayerCarRender && plrPx > 0 && (int32_t)g_eax > plrPx) {
+        g_eax = (uint32_t)plrPx;
+    } else if (aiPx > 0 && g_curCarDetail > 0 && !g_curCarIsTraffic && (int32_t)g_eax > aiPx) {
+        g_eax = (uint32_t)aiPx;
     }
 }
 #else
