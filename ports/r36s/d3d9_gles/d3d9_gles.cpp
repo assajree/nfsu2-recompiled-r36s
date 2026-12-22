@@ -2363,12 +2363,20 @@ void IDirect3DDevice9GLES::applyViewportAndScissor() {
     }
 }
 
+static DWORD g_lastFogColor = 0;
+
 STDMETHODIMP IDirect3DDevice9GLES::Clear(DWORD Count, const D3DRECT* pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil) {
     if (m_fboDirty) bindRenderTarget();
     GLbitfield mask = 0;
     if (Flags & D3DCLEAR_TARGET) {
-        glClearColor(((Color >> 16) & 0xFF) / 255.0f, ((Color >> 8) & 0xFF) / 255.0f, (Color & 0xFF) / 255.0f,
-                     ((Color >> 24) & 0xFF) / 255.0f);
+        D3DCOLOR clearCol = Color;
+        const float drawDist = nfs_effective_draw_dist ? nfs_effective_draw_dist() : 0.0f;
+        if (!m_rtFlip && drawDist > 0.0f && g_lastFogColor != 0 && (clearCol & 0xFFFFFFu) == 0) {
+            // Fill horizon gaps left by draw-distance culling with the active fog colour instead of raw black.
+            clearCol = (clearCol & 0xFF000000u) | (g_lastFogColor & 0x00FFFFFFu);
+        }
+        glClearColor(((clearCol >> 16) & 0xFF) / 255.0f, ((clearCol >> 8) & 0xFF) / 255.0f, (clearCol & 0xFF) / 255.0f,
+                     ((clearCol >> 24) & 0xFF) / 255.0f);
         mask |= GL_COLOR_BUFFER_BIT;
     }
     if ((Flags & D3DCLEAR_ZBUFFER) && m_currentDepthBuffer) {
@@ -3218,6 +3226,7 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
     // ---- fog (D3D9 fixed-function fog after the pixel shader) ----
     uint32_t fogMode = kFogNone;
     if (m_rs[D3DRS_FOGENABLE] && !(m_boundPS && m_boundPS->majorVersion() >= 3)) {
+        if ((m_rs[D3DRS_FOGCOLOR] & 0xFFFFFFu) != 0) g_lastFogColor = m_rs[D3DRS_FOGCOLOR];
         switch (m_rs[D3DRS_FOGTABLEMODE]) {
             case D3DFOG_LINEAR: fogMode = kFogLinear; break;
             case D3DFOG_EXP: fogMode = kFogExp; break;
