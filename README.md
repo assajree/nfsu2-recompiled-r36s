@@ -70,6 +70,17 @@ cd nfsu2-recompiled-r36s
 python3 build.py /path/to/SPEED2.EXE
 ```
 
+#### Estimated Build Time (12-core PC)
+
+| Stage | Approximate Time |
+| :--- | :--- |
+| Fetch `pcrecomp` lifter & setup | `< 1 min` |
+| Lift `SPEED2.EXE` to C (27,742 functions) & x87 analysis | `~10 min` |
+| Compile lifted C for Cortex-A35 (GCC 11 `-O2`) | `~14 min` |
+| Compile runtime (D3D9→GLES2, input, audio) & link | `< 1 min` |
+| **Total first build** | **`~30 min`** *(up to `~90 min` on slower laptops)* |
+| **Rebuild / fast relink** (runtime changes only, cached guest `.o`) | **`~20 s – 1 min`** |
+
 See [**BUILD.md**](BUILD.md) for prerequisites, Docker setup, and troubleshooting.
 
 ---
