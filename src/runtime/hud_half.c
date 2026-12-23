@@ -427,6 +427,13 @@ extern void sub_0048AC80_orig(void);
 
 static int g_aiDetail = -1, g_trafDetail = -1, g_cdDebug = -1;
 static int g_aiMaxModels = 0, g_trafMaxModels = 0, g_aiLodPx = 0, g_playerLodPx = 0;
+static int g_aiHiLodCount = -1;      /* -1=off, >=0: max nearest AI cars within dist allowed g_aiLodPx */
+static float g_aiHiLodDist = 10.0f;  /* metres from player car */
+static float g_aiHiLodDistSq = 100.0f;
+static int g_aiFarLodPx = 15;        /* LOD px for AI cars beyond count or distance */
+static uint32_t g_curCarRi = 0;
+#define MAX_AI_DIST_TRACK 16
+static struct { uint32_t ri; uint32_t frame; float d2; } g_aiDistTrack[MAX_AI_DIST_TRACK];
 static int g_aiShadowOvr = -1, g_aiReflectOvr = -1; /* -1=auto(follow level), 0=off, 1=keep, 2=low(<=1) */
 static int g_inPlayerCarRender = 0;
 static int g_curCarDetail = 0;       /* 0..3 for the car currently being rendered */
@@ -444,6 +451,9 @@ static void cdInit(void) {
     const char* etm = getenv("NFSU2_TRAFFIC_MAX_MODELS");
     const char* elp = getenv("NFSU2_AI_LOD_PX");
     const char* epp = getenv("NFSU2_PLAYER_LOD_PX");
+    const char* ehic = getenv("NFSU2_AI_HI_LOD_COUNT");
+    const char* ehid = getenv("NFSU2_AI_HI_LOD_DIST");
+    const char* efar = getenv("NFSU2_AI_FAR_LOD_PX");
     const char* eash = getenv("NFSU2_AI_SHADOW");
     const char* earf = getenv("NFSU2_AI_REFLECT");
     const char* ed = getenv("NFSU2_CAR_DETAIL_DEBUG");
@@ -469,7 +479,26 @@ static void cdInit(void) {
     g_trafMaxModels = vtm;
     g_aiLodPx = vlp;
     g_playerLodPx = vpp;
-    g_aiDetail = (vam > 0 || vlp > 0) ? (va > 0 ? va : 1) : va;
+    if (ehic && *ehic) {
+        int v = atoi(ehic);
+        if (v < 0) v = 0;
+        if (v > 16) v = 16;
+        g_aiHiLodCount = v;
+    }
+    if (ehid && *ehid) {
+        float d = (float)atof(ehid);
+        if (d < 0.0f) d = 0.0f;
+        if (d > 200.0f) d = 200.0f;
+        g_aiHiLodDist = d;
+        g_aiHiLodDistSq = d * d;
+    }
+    if (efar && *efar) {
+        int v = atoi(efar);
+        if (v < 0) v = 0;
+        if (v > 400) v = 400;
+        g_aiFarLodPx = v;
+    }
+    g_aiDetail = (vam > 0 || vlp > 0 || g_aiHiLodCount >= 0) ? (va > 0 ? va : 1) : va;
     g_trafDetail = (vtm > 0) ? 2 : vt;
     if (eash && *eash) g_aiShadowOvr = atoi(eash) ? 1 : 0;
     if (earf && *earf) {
@@ -477,9 +506,9 @@ static void cdInit(void) {
         else g_aiReflectOvr = atoi(earf) ? 1 : 0;
     }
     g_cdDebug = (ed && ed[0] == '1') ? 1 : 0;
-    if (g_aiDetail > 0 || g_trafDetail > 0 || g_playerLodPx > 0 || g_aiShadowOvr >= 0 || g_aiReflectOvr >= 0 || g_cdDebug) {
-        printf("[NFSU2 CAR_DETAIL] enabled: plrLodPx=%d ai=%d(max=%d,lodPx=%d,shadow=%d,reflect=%d) traffic=%d(max=%d) debug=%d\n",
-               g_playerLodPx, g_aiDetail, g_aiMaxModels, g_aiLodPx, g_aiShadowOvr, g_aiReflectOvr, g_trafDetail, g_trafMaxModels, g_cdDebug);
+    if (g_aiDetail > 0 || g_trafDetail > 0 || g_playerLodPx > 0 || g_aiHiLodCount >= 0 || g_aiShadowOvr >= 0 || g_aiReflectOvr >= 0 || g_cdDebug) {
+        printf("[NFSU2 CAR_DETAIL] enabled: plrLodPx=%d ai=%d(max=%d,lodPx=%d,hiCnt=%d,hiDist=%.1fm,farPx=%d,shadow=%d,reflect=%d) traffic=%d(max=%d) debug=%d\n",
+               g_playerLodPx, g_aiDetail, g_aiMaxModels, g_aiLodPx, g_aiHiLodCount, g_aiHiLodDist, g_aiFarLodPx, g_aiShadowOvr, g_aiReflectOvr, g_trafDetail, g_trafMaxModels, g_cdDebug);
     }
 }
 
@@ -698,11 +727,13 @@ static void cdRunCarRender(int fromTraffic) {
     const int prevTraf   = g_curCarIsTraffic;
     const int prevIdx    = g_curCarModelIdx;
     const int prevBody   = g_curCarKeptBody;
+    const uint32_t prevRi = g_curCarRi;
 
     g_curCarDetail    = level;
     g_curCarIsTraffic = (cls == 2);
     g_curCarModelIdx  = 0;
     g_curCarKeptBody  = 0;
+    g_curCarRi        = g_ecx;
 
     if (level >= 1) {
         if (cls == 1) {
@@ -733,6 +764,7 @@ static void cdRunCarRender(int fromTraffic) {
     g_curCarIsTraffic = prevTraf;
     g_curCarModelIdx  = prevIdx;
     g_curCarKeptBody  = prevBody;
+    g_curCarRi        = prevRi;
 }
 
 void sub_00620860(void) { cdRunCarRender(0); }
@@ -751,12 +783,84 @@ int nfs_cycle_player_lod_px(void) {
     return next;
 }
 
+/* Rank active AI cars by squared distance to the player car.
+ * Returns 1 if this AI car is within g_aiHiLodDist AND among the nearest g_aiHiLodCount cars. */
+static int aiQualifiesForHiLod(uint32_t ri, float d2, int inFront, uint32_t curFrame) {
+    if (g_aiHiLodCount <= 0) return 0;
+    int freeIdx = -1, oldIdx = 0;
+    uint32_t oldAge = 0;
+    int foundIdx = -1;
+    for (int i = 0; i < MAX_AI_DIST_TRACK; ++i) {
+        if (g_aiDistTrack[i].ri == ri) { foundIdx = i; break; }
+        uint32_t age = curFrame - g_aiDistTrack[i].frame;
+        if (g_aiDistTrack[i].ri == 0u || age > 4u) freeIdx = i;
+        else if (age > oldAge) { oldAge = age; oldIdx = i; }
+    }
+    int slot = (foundIdx >= 0) ? foundIdx : (freeIdx >= 0 ? freeIdx : oldIdx);
+    g_aiDistTrack[slot].ri = ri;
+    g_aiDistTrack[slot].frame = curFrame;
+    /* Cars behind the player get a sentinel distance so they never consume top-N slots. */
+    g_aiDistTrack[slot].d2 = inFront ? d2 : 1e30f;
+
+    if (!inFront || d2 > g_aiHiLodDistSq) return 0;
+
+    int rank = 0;
+    for (int i = 0; i < MAX_AI_DIST_TRACK; ++i) {
+        if (i == slot || g_aiDistTrack[i].ri == 0u) continue;
+        if (curFrame - g_aiDistTrack[i].frame > 2u) continue;
+        if (g_aiDistTrack[i].d2 < d2 || (g_aiDistTrack[i].d2 == d2 && g_aiDistTrack[i].ri < ri)) {
+            ++rank;
+        }
+    }
+    return rank < g_aiHiLodCount;
+}
+
 /* Clamp eView::GetPixelSize for Player/AI cars when NFSU2_PLAYER_LOD_PX / NFSU2_AI_LOD_PX > 0
- * so sub_00620860 selects the car's own low-poly LOD mesh (complete body + all 4 wheels). */
+ * so sub_00620860 selects the car's own low-poly LOD mesh (complete body + all 4 wheels).
+ * When NFSU2_AI_HI_LOD_COUNT >= 0, only the nearest N AI cars IN FRONT of the player and
+ * within NFSU2_AI_HI_LOD_DIST metres receive g_aiLodPx; all other AI cars (including any car
+ * behind the player regardless of distance) receive g_aiFarLodPx (default 15 px). */
 void sub_0048AC80(void) {
+    const int useNearest = (g_aiHiLodCount >= 0 && !g_inPlayerCarRender && g_curCarDetail > 0 && !g_curCarIsTraffic && g_curCarRi);
+    int hasD2 = 0, inFront = 0;
+    float d2 = 0.0f;
+    uint32_t curFrame = 0u;
+    if (useNearest) {
+        curFrame = getD3D9PresentCount();
+        if (aiPlayerFrame != 0xffffffffu && curFrame - aiPlayerFrame <= 4u) {
+            const uint32_t posPtr = *(const uint32_t*)ADDR(g_esp + 4u);
+            if (aiValidGuest(posPtr)) {
+                const float* p = (const float*)ADDR(posPtr);
+                const float dx = p[0] - aiPlayerPos[0];
+                const float dy = p[1] - aiPlayerPos[1];
+                const float dz = p[2] - aiPlayerPos[2];
+                d2 = dx * dx + dy * dy + dz * dz;
+                hasD2 = 1;
+                /* Project (car - player) onto camera forward vector [viewMat + 0x50..0x58]
+                 * so cars between the chase camera and the player are still treated as behind. */
+                if (aiValidGuest(g_ecx)) {
+                    const uint32_t vm = *(const uint32_t*)ADDR(g_ecx + 0x40u);
+                    if (aiValidGuest(vm)) {
+                        const float fx = *(const float*)ADDR(vm + 0x50u);
+                        const float fy = *(const float*)ADDR(vm + 0x54u);
+                        const float fz = *(const float*)ADDR(vm + 0x58u);
+                        const float fwdDot = dx * fx + dy * fy + dz * fz;
+                        inFront = (fwdDot > 0.0f);
+                    }
+                }
+            }
+        }
+    }
     sub_0048AC80_orig();
     const int plrPx = __atomic_load_n(&g_playerLodPx, __ATOMIC_RELAXED);
-    const int aiPx = __atomic_load_n(&g_aiLodPx, __ATOMIC_RELAXED);
+    int aiPx = __atomic_load_n(&g_aiLodPx, __ATOMIC_RELAXED);
+    if (useNearest && g_eax != 0u) {
+        if (hasD2 && aiQualifiesForHiLod(g_curCarRi, d2, inFront, curFrame)) {
+            aiPx = __atomic_load_n(&g_aiLodPx, __ATOMIC_RELAXED);
+        } else {
+            aiPx = g_aiFarLodPx;
+        }
+    }
     if (g_inPlayerCarRender && plrPx > 0 && (int32_t)g_eax > plrPx) {
         g_eax = (uint32_t)plrPx;
     } else if (aiPx > 0 && g_curCarDetail > 0 && !g_curCarIsTraffic && (int32_t)g_eax > aiPx) {
