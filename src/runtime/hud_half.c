@@ -427,6 +427,7 @@ extern void sub_0048AC80_orig(void);
 
 static int g_aiDetail = -1, g_trafDetail = -1, g_cdDebug = -1;
 static int g_aiMaxModels = 0, g_trafMaxModels = 0, g_aiLodPx = 0, g_playerLodPx = 0;
+static int g_aiShadowOvr = -1, g_aiReflectOvr = -1; /* -1=auto(follow level), 0=off, 1=keep, 2=low(<=1) */
 static int g_inPlayerCarRender = 0;
 static int g_curCarDetail = 0;       /* 0..3 for the car currently being rendered */
 static int g_curCarIsTraffic = 0;    /* 0 = AI Racer, 1 = Traffic */
@@ -443,6 +444,8 @@ static void cdInit(void) {
     const char* etm = getenv("NFSU2_TRAFFIC_MAX_MODELS");
     const char* elp = getenv("NFSU2_AI_LOD_PX");
     const char* epp = getenv("NFSU2_PLAYER_LOD_PX");
+    const char* eash = getenv("NFSU2_AI_SHADOW");
+    const char* earf = getenv("NFSU2_AI_REFLECT");
     const char* ed = getenv("NFSU2_CAR_DETAIL_DEBUG");
     int va = (ea && *ea) ? atoi(ea) : 0;
     int vt = (et && *et) ? atoi(et) : 0;
@@ -468,10 +471,15 @@ static void cdInit(void) {
     g_playerLodPx = vpp;
     g_aiDetail = (vam > 0 || vlp > 0) ? (va > 0 ? va : 1) : va;
     g_trafDetail = (vtm > 0) ? 2 : vt;
+    if (eash && *eash) g_aiShadowOvr = atoi(eash) ? 1 : 0;
+    if (earf && *earf) {
+        if (strcmp(earf, "low") == 0 || strcmp(earf, "2") == 0) g_aiReflectOvr = 2;
+        else g_aiReflectOvr = atoi(earf) ? 1 : 0;
+    }
     g_cdDebug = (ed && ed[0] == '1') ? 1 : 0;
-    if (g_aiDetail > 0 || g_trafDetail > 0 || g_playerLodPx > 0 || g_cdDebug) {
-        printf("[NFSU2 CAR_DETAIL] enabled: plrLodPx=%d ai=%d(max=%d,lodPx=%d) traffic=%d(max=%d) debug=%d\n",
-               g_playerLodPx, g_aiDetail, g_aiMaxModels, g_aiLodPx, g_trafDetail, g_trafMaxModels, g_cdDebug);
+    if (g_aiDetail > 0 || g_trafDetail > 0 || g_playerLodPx > 0 || g_aiShadowOvr >= 0 || g_aiReflectOvr >= 0 || g_cdDebug) {
+        printf("[NFSU2 CAR_DETAIL] enabled: plrLodPx=%d ai=%d(max=%d,lodPx=%d,shadow=%d,reflect=%d) traffic=%d(max=%d) debug=%d\n",
+               g_playerLodPx, g_aiDetail, g_aiMaxModels, g_aiLodPx, g_aiShadowOvr, g_aiReflectOvr, g_trafDetail, g_trafMaxModels, g_cdDebug);
     }
 }
 
@@ -697,8 +705,14 @@ static void cdRunCarRender(int fromTraffic) {
     g_curCarKeptBody  = 0;
 
     if (level >= 1) {
-        *(uint32_t*)ADDR(0x00870CC0u) = 0u; /* g_CarShadowEnable */
-        *(uint32_t*)ADDR(0x00870CB8u) = 0u; /* g_CarEnvironmentMapEnable */
+        if (cls == 1) {
+            if (g_aiShadowOvr == 0 || g_aiShadowOvr < 0) *(uint32_t*)ADDR(0x00870CC0u) = 0u; /* g_CarShadowEnable */
+            if (g_aiReflectOvr == 0 || g_aiReflectOvr < 0) *(uint32_t*)ADDR(0x00870CB8u) = 0u; /* g_CarEnvironmentMapEnable */
+            else if (g_aiReflectOvr == 2 && origEnvMap > 1u) *(uint32_t*)ADDR(0x00870CB8u) = 1u;
+        } else {
+            *(uint32_t*)ADDR(0x00870CC0u) = 0u; /* g_CarShadowEnable */
+            *(uint32_t*)ADDR(0x00870CB8u) = 0u; /* g_CarEnvironmentMapEnable */
+        }
         *(uint32_t*)ADDR(0x00870CC8u) = 0u; /* g_CarLightingEnable */
     }
     if (level >= 2) {
@@ -802,6 +816,28 @@ static int g_quadHasLast = 0;
 static uint64_t g_quadUniqKeys[64];
 static int g_quadUniqCount = 0;
 static int g_quadReplayGuard = 0;
+
+/* Per-(tex, fx) per-frame counters so NFSU2_PARTICLES_MAX_QUADS caps only high-volume
+ * square smoke bursts without starving floating race icons, ground rings, or nitro/sparks. */
+#define NFSU2_QCAP_SLOTS 32
+static struct {
+    uint64_t key;
+    int count;
+} g_qcapSlots[NFSU2_QCAP_SLOTS];
+static int g_qcapN = 0;
+
+/* Diagnostic histogram for identifying smoke vs race icons / ground rings (active only when NFSU2_PARTICLES_LOG=1). */
+#define NFSU2_QHIST_MAX 32
+static struct {
+    uint32_t texId;
+    uint32_t fx;
+    uint32_t q08;
+    uint32_t count;
+    float sxSum;
+    float sySum;
+    float aSum;
+} g_qhist[NFSU2_QHIST_MAX];
+static int g_qhistN = 0;
 
 /* Option B sort/merge queue (stores raw 0x58-byte ParticleQuad snapshot + original guest ptr). */
 #define NFSU2_QBUF_MAX 512
@@ -972,6 +1008,14 @@ void nfs_particles_on_present(void) {
                (double)g_quadStatFlushes / g_partStatFrames,
                (double)g_quadStatAdjSame / g_partStatFrames,
                (double)g_quadStatUniqSum / g_partStatFrames);
+        for (int i = 0; i < g_qhistN; ++i) {
+            const float n = (g_qhist[i].count > 0u) ? (float)g_qhist[i].count : 1.0f;
+            printf("[NFSU2 PARTICLE TEX] texId=0x%08x fx=0x%08x q08=0x%08x cnt=%u (%.1f/f) avgSz=(%.2f,%.2f) avgA=%.1f\n",
+                   g_qhist[i].texId, g_qhist[i].fx, g_qhist[i].q08, g_qhist[i].count,
+                   (double)g_qhist[i].count / g_partStatFrames,
+                   g_qhist[i].sxSum / n, g_qhist[i].sySum / n, g_qhist[i].aSum / n);
+        }
+        g_qhistN = 0;
         g_partStatFrames = g_partStatCalls = g_partStatKept = 0;
         g_partStatSkipDens = g_partStatSkipCap = g_partStatSkipPrio = g_partStatSkipAi = g_partStatRainSkip = 0;
         g_quadStatCalls = g_quadStatKept = g_quadStatSkip = g_quadStatFlushes = 0;
@@ -984,6 +1028,7 @@ void nfs_particles_on_present(void) {
     g_quadHasLast = 0;
     g_quadUniqCount = 0;
     g_qbufCount = 0;
+    g_qcapN = 0;
 }
 
 void sub_0061F880(void) {
@@ -1142,6 +1187,29 @@ void sub_005C0AE0(void) {
             if (g_quadUniqKeys[i] == key) { found = 1; break; }
         }
         if (!found && g_quadUniqCount < 64) g_quadUniqKeys[g_quadUniqCount++] = key;
+        const uint32_t texId = tex ? *(const uint32_t*)ADDR(tex + 4u) : 0u;
+        const uint32_t q08   = q ? *(const uint32_t*)ADDR(q + 8u) : 0u;
+        const float sx = q ? *(const float*)ADDR(q + 0x30u) : 0.0f;
+        const float sy = q ? *(const float*)ADDR(q + 0x34u) : 0.0f;
+        const float qa = q ? *(const float*)ADDR(q + 0x2Cu) : 0.0f;
+        int hi = -1;
+        for (int i = 0; i < g_qhistN; ++i) {
+            if (g_qhist[i].texId == texId && g_qhist[i].fx == fx && g_qhist[i].q08 == q08) { hi = i; break; }
+        }
+        if (hi < 0 && g_qhistN < NFSU2_QHIST_MAX) {
+            hi = g_qhistN++;
+            g_qhist[hi].texId = texId;
+            g_qhist[hi].fx = fx;
+            g_qhist[hi].q08 = q08;
+            g_qhist[hi].count = 0;
+            g_qhist[hi].sxSum = g_qhist[hi].sySum = g_qhist[hi].aSum = 0.0f;
+        }
+        if (hi >= 0) {
+            ++g_qhist[hi].count;
+            g_qhist[hi].sxSum += sx;
+            g_qhist[hi].sySum += sy;
+            g_qhist[hi].aSum += qa;
+        }
     }
 
     /* Near-camera cull: drop smoke/particle quads slammed right into the camera lens. */
@@ -1158,12 +1226,38 @@ void sub_005C0AE0(void) {
         }
     }
 
-    /* Option A: cap total particle quads submitted per frame. */
-    if (state == 6u && g_partMaxQuads > 0 && g_partQuadKept >= g_partMaxQuads) {
-        ++g_quadStatSkip;
-        g_eax = 1u;
-        g_esp += 4u; /* cdecl ret */
-        return;
+    /* Option A: per-(tex, fx) cap for square particle bursts (e.g. tire/launch smoke).
+     * Non-square billboards (e.g. 2:1 floating race icons) are never capped, and each
+     * (tex, fx) group gets its own budget so smoke cannot starve icons or ground rings. */
+    if (state == 6u && g_partMaxQuads > 0 && q) {
+        const float qsx = *(const float*)ADDR(q + 0x30u);
+        const float qsy = *(const float*)ADDR(q + 0x34u);
+        const float ax = qsx < 0.0f ? -qsx : qsx;
+        const float ay = qsy < 0.0f ? -qsy : qsy;
+        const float diff = ax > ay ? (ax - ay) : (ay - ax);
+        const float maxA = ax > ay ? ax : ay;
+        const int isNonSquareIcon = (maxA > 0.01f && diff > 0.05f * maxA);
+        if (!isNonSquareIcon) {
+            const uint64_t key = ((uint64_t)fx << 32) | (uint64_t)tex;
+            int si = -1;
+            for (int i = 0; i < g_qcapN; ++i) {
+                if (g_qcapSlots[i].key == key) { si = i; break; }
+            }
+            if (si < 0 && g_qcapN < NFSU2_QCAP_SLOTS) {
+                si = g_qcapN++;
+                g_qcapSlots[si].key = key;
+                g_qcapSlots[si].count = 0;
+            }
+            if (si >= 0) {
+                if (g_qcapSlots[si].count >= g_partMaxQuads) {
+                    ++g_quadStatSkip;
+                    g_eax = 1u;
+                    g_esp += 4u; /* cdecl ret */
+                    return;
+                }
+                ++g_qcapSlots[si].count;
+            }
+        }
     }
     ++g_partQuadKept;
     ++g_quadStatKept;
