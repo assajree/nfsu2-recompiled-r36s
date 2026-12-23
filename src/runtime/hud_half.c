@@ -328,6 +328,27 @@ static void aiMaybeLog(uint32_t frame) {
     }
 }
 
+#define MAX_BOT_TRACK 24
+static struct { uint32_t car; uint32_t frame; float pos[3]; } g_botTrack[MAX_BOT_TRACK];
+static void recordBotPos(uint32_t car, uint32_t frame, const float* p) {
+    int freeIdx = -1, oldIdx = 0;
+    uint32_t oldAge = 0;
+    for (int i = 0; i < MAX_BOT_TRACK; ++i) {
+        if (g_botTrack[i].car == car) {
+            g_botTrack[i].frame = frame;
+            g_botTrack[i].pos[0] = p[0]; g_botTrack[i].pos[1] = p[1]; g_botTrack[i].pos[2] = p[2];
+            return;
+        }
+        uint32_t age = frame - g_botTrack[i].frame;
+        if (g_botTrack[i].car == 0u || age > 30u) freeIdx = i;
+        else if (age > oldAge) { oldAge = age; oldIdx = i; }
+    }
+    int idx = (freeIdx >= 0) ? freeIdx : oldIdx;
+    g_botTrack[idx].car = car;
+    g_botTrack[idx].frame = frame;
+    g_botTrack[idx].pos[0] = p[0]; g_botTrack[idx].pos[1] = p[1]; g_botTrack[idx].pos[2] = p[2];
+}
+
 void nfs_ov_physics_update(void) {
     const uint32_t pm = g_ecx;
     const uint32_t frame = getD3D9PresentCount();
@@ -345,6 +366,9 @@ void nfs_ov_physics_update(void) {
                 return;
             }
             if (cls >= 2u && cls <= 4u) {
+                recordBotPos(car, frame, (const float*)ADDR(rb + 0x20u));
+            }
+            if (aiRate >= 2 && cls >= 2u && cls <= 4u) {
                 ++stAiPhysTot;
                 if (aiCarIsDistant(rb, frame)) {
                     float* stepPtr = (float*)ADDR(0x007FC070u);
@@ -728,7 +752,11 @@ void sub_0048AC80(void) {
 /* ---- Granular Particle System Control (v10: sub_00491E10 emitter + sub_0061EEA0 rain + sub_005C0AE0/sub_005CDE20 quad batcher) ---- */
 extern void sub_00491E10_orig(void);
 extern void sub_0061EEA0_orig(void);
+extern void sub_0061F880_orig(void);
 extern void sub_005C0AE0_orig(void);
+static int g_inWheelEmitter = 0;
+static uint32_t g_curWheelObj = 0;
+static uint32_t g_partDbgCount = 0;
 extern void sub_005CDE20_orig(void);
 
 static int g_partInit = 0;
@@ -738,6 +766,11 @@ static int g_partMaxQuads = 0;      /* 0 = unlimited, >0 = max sub_005C0AE0 quad
 static int g_partBatchMode = 0;     /* 0=passthrough, 1=adjacent coalesce, 2=sort+merge (Option B) */
 static int g_partScalePct = 100;    /* 50..300 (% quad width/height scale in sub_005C0AE0) */
 static float g_partScale = 1.0f;
+static int g_partAiMode = 1;        /* 0=off (drop bot/AI emitters), 1=on (default), 2=half (50%) */
+static float g_partAiDist = 0.0f;   /* 0..200 m (drop non-player emitters beyond this distance) */
+static float g_partAiDistSq = 0.0f;
+static int g_partAiToggle = 0;
+static uint32_t g_partStatSkipAi = 0;
 static int g_partAlphaPct = 100;    /* 50..300 (% alpha boost on [q+0x2C] in 0..255 range, clamped to 255.0) */
 static float g_partAlpha = 1.0f;
 static float g_partNearCull = 0.0f; /* 0..15 m (cull quads closer than this to player camera) */
@@ -835,6 +868,16 @@ static void partInit(void) {
         g_partNearCull = v;
         g_partNearCullSq = v * v;
     }
+    if ((e = getenv("NFSU2_PARTICLES_AI")) && *e) {
+        if (strcmp(e, "off") == 0 || strcmp(e, "0") == 0) g_partAiMode = 0;
+        else if (strcmp(e, "half") == 0 || strcmp(e, "2") == 0) g_partAiMode = 2;
+        else g_partAiMode = 1;
+    }
+    if ((e = getenv("NFSU2_PARTICLES_AI_DIST")) && *e) {
+        float v = (float)atof(e); if (v < 0.0f) v = 0.0f; if (v > 200.0f) v = 200.0f;
+        g_partAiDist = v;
+        g_partAiDistSq = v * v;
+    }
     if ((e = getenv("NFSU2_PARTICLES_RAIN")) && *e) g_partRain = atoi(e) ? 1 : 0;
     if ((e = getenv("NFSU2_PARTICLES_PRIORITY")) && *e) {
         int v = atoi(e); if (v < 0) v = 0; if (v > 3) v = 3;
@@ -845,11 +888,12 @@ static void partInit(void) {
 
     if ((preset && *preset) || g_partDensity != 100 || g_partMaxFrame != 0 || g_partMaxQuads != 0 ||
         g_partBatchMode != 0 || g_partScalePct != 100 || g_partAlphaPct != 100 || g_partNearCull > 0.0f ||
+        g_partAiMode != 1 || g_partAiDist > 0.0f ||
         !g_partRain || g_partMaxPrio != 3 || !g_partAlwaysOn || g_partLog) {
-        printf("[NFSU2 PARTICLE] preset=%s enable=%d density=%d%% max_frame=%d max_quads=%d batch=%d scale=%d%% alpha=%d%% near_cull=%.1fm rain=%d max_prio=%d alwayson=%d log=%d\n",
+        printf("[NFSU2 PARTICLE] preset=%s enable=%d density=%d%% max_frame=%d max_quads=%d batch=%d scale=%d%% alpha=%d%% near_cull=%.1fm ai=%d ai_dist=%.0fm rain=%d max_prio=%d alwayson=%d log=%d\n",
                (preset && *preset) ? preset : "auto", g_partForceEnable, g_partDensity,
                g_partMaxFrame, g_partMaxQuads, g_partBatchMode, g_partScalePct, g_partAlphaPct, g_partNearCull,
-               g_partRain, g_partMaxPrio, g_partAlwaysOn, g_partLog);
+               g_partAiMode, g_partAiDist, g_partRain, g_partMaxPrio, g_partAlwaysOn, g_partLog);
     }
 }
 
@@ -914,12 +958,13 @@ void nfs_particles_on_present(void) {
     }
     g_quadStatUniqSum += (uint32_t)g_quadUniqCount;
     if (g_partLog && ++g_partStatFrames >= 120u) {
-        printf("[NFSU2 PARTICLE] avg/f: calls=%.1f kept=%.1f skip_dens=%.1f skip_cap=%.1f skip_prio=%.1f rain_skip=%.1f | quads: calls=%.1f kept=%.1f skip=%.1f flushes=%.1f adj_same=%.1f uniq_texfx=%.1f\n",
+        printf("[NFSU2 PARTICLE] avg/f: calls=%.1f kept=%.1f skip_dens=%.1f skip_cap=%.1f skip_prio=%.1f skip_ai=%.1f rain_skip=%.1f | quads: calls=%.1f kept=%.1f skip=%.1f flushes=%.1f adj_same=%.1f uniq_texfx=%.1f\n",
                (double)g_partStatCalls / g_partStatFrames,
                (double)g_partStatKept / g_partStatFrames,
                (double)g_partStatSkipDens / g_partStatFrames,
                (double)g_partStatSkipCap / g_partStatFrames,
                (double)g_partStatSkipPrio / g_partStatFrames,
+               (double)g_partStatSkipAi / g_partStatFrames,
                (double)g_partStatRainSkip / g_partStatFrames,
                (double)g_quadStatCalls / g_partStatFrames,
                (double)g_quadStatKept / g_partStatFrames,
@@ -928,9 +973,10 @@ void nfs_particles_on_present(void) {
                (double)g_quadStatAdjSame / g_partStatFrames,
                (double)g_quadStatUniqSum / g_partStatFrames);
         g_partStatFrames = g_partStatCalls = g_partStatKept = 0;
-        g_partStatSkipDens = g_partStatSkipCap = g_partStatSkipPrio = g_partStatRainSkip = 0;
+        g_partStatSkipDens = g_partStatSkipCap = g_partStatSkipPrio = g_partStatSkipAi = g_partStatRainSkip = 0;
         g_quadStatCalls = g_quadStatKept = g_quadStatSkip = g_quadStatFlushes = 0;
         g_quadStatAdjSame = g_quadStatUniqSum = 0;
+        g_partDbgCount = 0;
     }
     g_partFrameCount = 0;
     g_partFrameKept = 0;
@@ -940,11 +986,21 @@ void nfs_particles_on_present(void) {
     g_qbufCount = 0;
 }
 
+void sub_0061F880(void) {
+    const int prevIn = g_inWheelEmitter;
+    const uint32_t prevObj = g_curWheelObj;
+    g_inWheelEmitter = 1;
+    g_curWheelObj = g_ecx;
+    sub_0061F880_orig();
+    g_inWheelEmitter = prevIn;
+    g_curWheelObj = prevObj;
+}
+
 void sub_00491E10(void) {
     partInit();
     /* Only apply filtering while actively driving in-game (GameFlowState == 6). */
     const uint32_t state = *(const uint32_t*)ADDR(0x008654A4u);
-    if (state == 6u && (g_partDensity < 100 || g_partMaxFrame > 0 || g_partMaxPrio < 3 || !g_partAlwaysOn)) {
+    if (state == 6u && (g_partDensity < 100 || g_partMaxFrame > 0 || g_partMaxPrio < 3 || !g_partAlwaysOn || g_partAiMode != 1 || g_partAiDistSq > 0.0f || g_partLog)) {
         ++g_partStatCalls;
         ++g_partFrameCount;
         const uint32_t emitter = *(const uint32_t*)ADDR(g_esp + 4u);
@@ -954,6 +1010,69 @@ void sub_00491E10(void) {
         if (prio < 0 || prio > 3) prio = 0;
 
         if (!(g_partAlwaysOn && alwaysOn)) {
+            /* AI/Bot & distant emitter culling: only filter wheel emitters (sub_0061F880)
+             * so world/event icons, ground rings, and non-car alwaysOn effects are never culled. */
+            if (emitter && g_inWheelEmitter && (g_partAiMode != 1 || g_partAiDistSq > 0.0f || g_partLog)) {
+                const uint32_t curFrame = getD3D9PresentCount();
+                const int usePlr = (aiPlayerFrame != 0xffffffffu && curFrame - aiPlayerFrame <= 4u);
+                if (usePlr || g_partHasCam) {
+                    const float refX = usePlr ? aiPlayerPos[0] : g_partCamX;
+                    const float refY = usePlr ? aiPlayerPos[1] : g_partCamY;
+                    const float refZ = usePlr ? aiPlayerPos[2] : g_partCamZ;
+                    const float plrRadiusSq = usePlr ? (3.0f * 3.0f) : (9.0f * 9.0f);
+                    const float ex = *(const float*)ADDR(emitter + 0x70u);
+                    const float ey = *(const float*)ADDR(emitter + 0x74u);
+                    const float ez = *(const float*)ADDR(emitter + 0x78u);
+                    const float dx = ex - refX, dy = ey - refY, dz = ez - refZ;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (g_partLog && g_partDbgCount < 8u) {
+                        ++g_partDbgCount;
+                        printf("[NFSU2 PARTICLE DBG] wheel=1 obj=0x%x spec=0x%x always=%d em=(%.1f,%.1f,%.1f) ref=(%.1f,%.1f,%.1f) d2=%.1f usePlr=%d\n",
+                               g_curWheelObj, spec, alwaysOn, ex, ey, ez, refX, refY, refZ, d2, usePlr);
+                    }
+                    int isBot = (d2 > plrRadiusSq);
+                    if (!isBot && usePlr) {
+                        /* Voronoi nearest-car test: catches bots parked/rubbing side-by-side inside plrRadius. */
+                        for (int i = 0; i < MAX_BOT_TRACK; ++i) {
+                            if (g_botTrack[i].car && (curFrame - g_botTrack[i].frame) <= 4u) {
+                                const float bx = ex - g_botTrack[i].pos[0];
+                                const float by = ey - g_botTrack[i].pos[1];
+                                const float bz = ez - g_botTrack[i].pos[2];
+                                const float bd2 = bx * bx + by * by + bz * bz;
+                                if (bd2 < d2) {
+                                    isBot = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (isBot) {
+                        if (g_partAiDistSq > 0.0f && d2 > g_partAiDistSq) {
+                            ++g_partStatSkipAi;
+                            g_esp += 16u; /* ret 0xc */
+                            return;
+                        }
+                        if (g_partAiMode == 0) {
+                            ++g_partStatSkipAi;
+                            g_esp += 16u;
+                            return;
+                        }
+                        if (g_partAiMode == 2 && ((g_partAiToggle ^= 1) == 0)) {
+                            ++g_partStatSkipAi;
+                            g_esp += 16u;
+                            return;
+                        }
+                    }
+                }
+            } else if (g_partLog && emitter && !g_inWheelEmitter && g_partDbgCount < 8u) {
+                ++g_partDbgCount;
+                const float ex = *(const float*)ADDR(emitter + 0x70u);
+                const float ey = *(const float*)ADDR(emitter + 0x74u);
+                const float ez = *(const float*)ADDR(emitter + 0x78u);
+                printf("[NFSU2 PARTICLE DBG] wheel=0 obj=0x%x spec=0x%x always=%d em=(%.1f,%.1f,%.1f) plr=(%.1f,%.1f,%.1f)\n",
+                       0u, spec, alwaysOn, ex, ey, ez, aiPlayerPos[0], aiPlayerPos[1], aiPlayerPos[2]);
+            }
+
             if (g_partDensity <= 0) {
                 ++g_partStatSkipDens;
                 g_esp += 16u; /* ret 0xc */

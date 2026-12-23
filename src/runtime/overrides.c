@@ -947,8 +947,10 @@ static void ov_build(void) {
         ov_put(NFS_VA(0x0066A93B), nfs_fx_lazy_commit); ov_put(NFS_VA(0x0065AAEC), nfs_fx_lazy_end_pass); ov_put(NFS_VA(0x0065AA06), nfs_fx_lazy_end);
     }
 #if NFS_EXE_VARIANT == NFS_EXE_V10
+    /* Always install nfs_ov_physics_update on v10 so aiPlayerPos stays fresh for AI particle filtering
+     * even when NFSU2_DISTANT_AI_RATE == 0 (AI physics scaling inside stays gated on aiRate >= 2). */
+    ov_put(0x005B6FF0u, nfs_ov_physics_update);
     if (nfs_distant_ai_rate() >= 2) {
-        ov_put(0x005B6FF0u, nfs_ov_physics_update);
         ov_put(0x0042DF50u, nfs_ov_ai_drag);
         ov_put(0x0042C100u, nfs_ov_ai_race);
         ov_put(0x00429DD0u, nfs_ov_ai_traffic);
