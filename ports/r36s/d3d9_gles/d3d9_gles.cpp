@@ -2217,7 +2217,92 @@ STDMETHODIMP IDirect3DDevice9GLES::CreateDepthStencilSurface(UINT Width, UINT He
 }
 
 STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface, const RECT* pSourceRect, IDirect3DSurface9* pDestSurface, const RECT* pDestRect, D3DTEXTUREFILTERTYPE Filter) {
-    noteUnimplemented("StretchRect");
+    static const bool enabled = [] {
+        const char* e = std::getenv("NFSU2_STRETCH_RECT");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled || !pSourceSurface || !pDestSurface) return D3D_OK;
+
+    auto* src = static_cast<IDirect3DSurface9GLES*>(pSourceSurface);
+    auto* dst = static_cast<IDirect3DSurface9GLES*>(pDestSurface);
+    const GLuint dstTex = dst->getGLTexture();
+    const bool srcIsBB = (src == m_defaultBackBuffer);
+    const GLuint srcTex = srcIsBB ? m_bbTex : src->getGLTexture();
+
+    const int sw = static_cast<int>(src->getWidth());
+    const int sh = static_cast<int>(src->getHeight());
+    const int dw = static_cast<int>(dst->getWidth());
+    const int dh = static_cast<int>(dst->getHeight());
+
+    int sx0 = pSourceRect ? pSourceRect->left : 0;
+    int sy0 = pSourceRect ? pSourceRect->top : 0;
+    int sx1 = pSourceRect ? pSourceRect->right : sw;
+    int sy1 = pSourceRect ? pSourceRect->bottom : sh;
+    int dx0 = pDestRect ? pDestRect->left : 0;
+    int dy0 = pDestRect ? pDestRect->top : 0;
+    int dx1 = pDestRect ? pDestRect->right : dw;
+    int dy1 = pDestRect ? pDestRect->bottom : dh;
+
+    static int s_logN = 0;
+    if (s_logN < 5) {
+        ++s_logN;
+        std::printf("[D3D9 StretchRect] src=%s(%ux%u,tex=%u) [%d,%d..%d,%d] -> dst(%ux%u,tex=%u,lvl=%u) [%d,%d..%d,%d] filter=%d\n",
+                    srcIsBB ? "BB" : "RT", src->getWidth(), src->getHeight(), srcTex,
+                    sx0, sy0, sx1, sy1, dst->getWidth(), dst->getHeight(), dstTex, dst->getLevel(),
+                    dx0, dy0, dx1, dy1, static_cast<int>(Filter));
+    }
+
+    if (!dstTex) return D3D_OK;
+    if (!srcIsBB && !srcTex) return D3D_OK;
+
+    // Optional frame divider (NFSU2_STRETCH_RATE=2..8) to cut Mali-G31 tile-flush bandwidth
+    // for raindrop refraction copies while keeping the previous copy valid (never black).
+    static const int stretchRate = [] {
+        const char* e = std::getenv("NFSU2_STRETCH_RATE");
+        int v = (e && *e) ? std::atoi(e) : 1;
+        return (v < 1) ? 1 : (v > 8 ? 8 : v);
+    }();
+    static uint32_t s_lastStretchFrame = 0xFFFFFFFFu;
+    static GLuint s_lastStretchDstTex = 0;
+    const uint32_t curFrame = getD3D9PresentCount();
+    if (stretchRate > 1 && dstTex == s_lastStretchDstTex && s_lastStretchFrame != 0xFFFFFFFFu &&
+        (curFrame - s_lastStretchFrame) < static_cast<uint32_t>(stretchRate)) {
+        return D3D_OK;
+    }
+    s_lastStretchFrame = curFrame;
+    s_lastStretchDstTex = dstTex;
+
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    GLint prevTex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+
+    const GLuint readFbo = srcIsBB ? m_bbFbo : m_fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, readFbo);
+    if (!srcIsBB) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src->getTarget(), srcTex, src->getLevel());
+    }
+
+    // Clamp copy region to valid bounds for glCopyTexSubImage2D.
+    const int cw = std::min(sx1 - sx0, dx1 - dx0);
+    const int ch = std::min(sy1 - sy0, dy1 - dy0);
+    if (cw > 0 && ch > 0 && sx0 >= 0 && sy0 >= 0 && sx0 + cw <= sw && sy0 + ch <= sh &&
+        dx0 >= 0 && dy0 >= 0 && dx0 + cw <= dw && dy0 + ch <= dh) {
+        glBindTexture(dst->getTarget(), dstTex);
+        if (srcIsBB && m_bbFbo == 0) {
+            // Window framebuffer is bottom-up; flip Y for copy.
+            const int flipY = sh - (sy0 + ch);
+            glCopyTexSubImage2D(dst->getTarget(), static_cast<GLint>(dst->getLevel()), dx0, dy0, sx0, flipY, cw, ch);
+        } else {
+            glCopyTexSubImage2D(dst->getTarget(), static_cast<GLint>(dst->getLevel()), dx0, dy0, sx0, sy0, cw, ch);
+        }
+        dst->markUploaded();
+    }
+
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    glsc::invalidate();
+    m_fboDirty = true;
     return D3D_OK;
 }
 

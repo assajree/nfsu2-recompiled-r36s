@@ -903,6 +903,11 @@ void nfs_particle_set_cam(float x, float y, float z) {
     g_partHasCam = 1;
 }
 static int g_partRain = 1;          /* 0|1: sub_0061EEA0 */
+static int g_forceRain = 0;         /* 0|1: NFSU2_FORCE_RAIN (force rain intensity for testing) */
+static int g_rainDensity = 100;     /* 0..100: NFSU2_RAIN_DENSITY (% of 400 rain drops via 0x803968 / intensity) */
+static int g_rainLogCalls = 0;
+static uint32_t g_rainLastPtr = 0;
+static uint32_t g_rainOrig7FAA50 = 0, g_rainOrig8A1D38 = 0, g_rainOrig803968 = 0, g_rainOrigCaptured = 0;
 static int g_partMaxPrio = 3;       /* 0..3: max EmitterSpec+0x1F value allowed */
 static int g_partAlwaysOn = 1;      /* 0|1: let EmitterSpec+0x21 bypass off/thinning */
 static int g_partLog = 0;           /* 0|1: diagnostic stats every 120 frames */
@@ -1019,6 +1024,11 @@ static void partInit(void) {
         g_partAiDistSq = v * v;
     }
     if ((e = getenv("NFSU2_PARTICLES_RAIN")) && *e) g_partRain = atoi(e) ? 1 : 0;
+    if ((e = getenv("NFSU2_FORCE_RAIN")) && *e) g_forceRain = atoi(e) ? 1 : 0;
+    if ((e = getenv("NFSU2_RAIN_DENSITY")) && *e) {
+        int v = atoi(e); if (v < 0) v = 0; if (v > 100) v = 100;
+        g_rainDensity = v;
+    }
     if ((e = getenv("NFSU2_PARTICLES_PRIORITY")) && *e) {
         int v = atoi(e); if (v < 0) v = 0; if (v > 3) v = 3;
         g_partMaxPrio = v;
@@ -1029,11 +1039,11 @@ static void partInit(void) {
     if ((preset && *preset) || g_partDensity != 100 || g_partMaxFrame != 0 || g_partMaxQuads != 0 ||
         g_partBatchMode != 0 || g_partScalePct != 100 || g_partAlphaPct != 100 || g_partNearCull > 0.0f ||
         g_partAiMode != 1 || g_partAiDist > 0.0f ||
-        !g_partRain || g_partMaxPrio != 3 || !g_partAlwaysOn || g_partLog) {
-        printf("[NFSU2 PARTICLE] preset=%s enable=%d density=%d%% max_frame=%d max_quads=%d batch=%d scale=%d%% alpha=%d%% near_cull=%.1fm ai=%d ai_dist=%.0fm rain=%d max_prio=%d alwayson=%d log=%d\n",
+        !g_partRain || g_forceRain || g_rainDensity != 100 || g_partMaxPrio != 3 || !g_partAlwaysOn || g_partLog) {
+        printf("[NFSU2 PARTICLE] preset=%s enable=%d density=%d%% max_frame=%d max_quads=%d batch=%d scale=%d%% alpha=%d%% near_cull=%.1fm ai=%d ai_dist=%.0fm rain=%d force_rain=%d rain_dens=%d%% max_prio=%d alwayson=%d log=%d\n",
                (preset && *preset) ? preset : "auto", g_partForceEnable, g_partDensity,
                g_partMaxFrame, g_partMaxQuads, g_partBatchMode, g_partScalePct, g_partAlphaPct, g_partNearCull,
-               g_partAiMode, g_partAiDist, g_partRain, g_partMaxPrio, g_partAlwaysOn, g_partLog);
+               g_partAiMode, g_partAiDist, g_partRain, g_forceRain, g_rainDensity, g_partMaxPrio, g_partAlwaysOn, g_partLog);
     }
 }
 
@@ -1118,6 +1128,26 @@ void nfs_particles_on_present(void) {
                    g_qhist[i].texId, g_qhist[i].fx, g_qhist[i].q08, g_qhist[i].count,
                    (double)g_qhist[i].count / g_partStatFrames,
                    g_qhist[i].sxSum / n, g_qhist[i].sySum / n, g_qhist[i].aSum / n);
+        }
+        if (g_partLog && g_rainLastPtr && aiValidGuest(g_rainLastPtr)) {
+            const uint32_t r = g_rainLastPtr;
+            printf("[NFSU2 RAIN] calls/f=%.1f orig(7FAA50=%u,8A1D38=0x%x) cur(7FAA50=%u,8A1D38=0x%x,803A60=%u,8A1D48=%u,8A1F34=%u,870CEC=%u) int=%.2f tgt=%.2f drops=%u layers=(%u,%u,%u) force=%d\n",
+                   (double)g_rainLogCalls / g_partStatFrames,
+                   g_rainOrig7FAA50, g_rainOrig8A1D38,
+                   *(const uint32_t*)ADDR(0x007FAA50u),
+                   *(const uint32_t*)ADDR(0x008A1D38u),
+                   *(const uint32_t*)ADDR(0x00803A60u),
+                   *(const uint32_t*)ADDR(0x008A1D48u),
+                   *(const uint32_t*)ADDR(0x008A1F34u),
+                   *(const uint32_t*)ADDR(0x00870CECu),
+                   *(const float*)ADDR(r + 0x1F0u),
+                   *(const float*)ADDR(r + 0x5094u),
+                   *(const uint32_t*)ADDR(r + 0x1F4u),
+                   *(const uint32_t*)ADDR(r + 0x4D1Cu),
+                   *(const uint32_t*)ADDR(r + 0x4D20u),
+                   *(const uint32_t*)ADDR(r + 0x4D24u),
+                   g_forceRain);
+            g_rainLogCalls = 0;
         }
         g_qhistN = 0;
         g_partStatFrames = g_partStatCalls = g_partStatKept = 0;
@@ -1258,10 +1288,44 @@ void sub_00491E10(void) {
 
 void sub_0061EEA0(void) {
     partInit();
-    if (!g_partRain) {
+    if (!g_partRain || g_rainDensity <= 0) {
         ++g_partStatRainSkip;
         g_esp += 4u; /* ret */
         return;
+    }
+    const uint32_t rainObj = g_ecx;
+    if (!g_rainOrigCaptured) {
+        g_rainOrigCaptured = 1;
+        g_rainOrig7FAA50 = *(const uint32_t*)ADDR(0x007FAA50u);
+        g_rainOrig8A1D38 = *(const uint32_t*)ADDR(0x008A1D38u);
+        g_rainOrig803968 = *(const uint32_t*)ADDR(0x00803968u);
+    }
+    if (aiValidGuest(rainObj)) {
+        g_rainLastPtr = rainObj;
+        ++g_rainLogCalls;
+        if (*(const uint32_t*)ADDR(0x008654A4u) == 6u) {
+            const float dens = (float)g_rainDensity / 100.0f;
+            if (g_forceRain) {
+                *(uint32_t*)ADDR(0x007FAA50u) = 1u;
+                *(float*)ADDR(0x00803968u) = dens;
+                *(float*)ADDR(0x008A1D38u) = dens; /* non-zero triggers 0x803968 override in sub_00613730 */
+                *(float*)ADDR(rainObj + 0x5094u) = dens;
+                *(float*)ADDR(rainObj + 0x1F0u) = dens;
+            } else if (g_rainDensity < 100) {
+                /* Cap natural rain intensity/drop count without forcing rain when weather is dry. */
+                const float curTgt = *(const float*)ADDR(rainObj + 0x5094u);
+                const float curInt = *(const float*)ADDR(rainObj + 0x1F0u);
+                if (curTgt > dens) *(float*)ADDR(rainObj + 0x5094u) = dens;
+                if (curInt > dens) *(float*)ADDR(rainObj + 0x1F0u) = dens;
+                if (curInt > 0.001f || curTgt > 0.001f) {
+                    *(float*)ADDR(0x00803968u) = dens;
+                    *(float*)ADDR(0x008A1D38u) = (curInt > dens) ? dens : curInt;
+                } else {
+                    *(uint32_t*)ADDR(0x008A1D38u) = g_rainOrig8A1D38;
+                    *(uint32_t*)ADDR(0x00803968u) = g_rainOrig803968;
+                }
+            }
+        }
     }
     sub_0061EEA0_orig();
 }

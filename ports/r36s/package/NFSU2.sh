@@ -309,25 +309,45 @@ esac
 [ -z "$NFSU2_AI_MAX_MODELS" ] && NFSU2_AI_MAX_MODELS=0
 [ -z "$NFSU2_TRAFFIC_MAX_MODELS" ] && NFSU2_TRAFFIC_MAX_MODELS=0
 export NFSU2_POTATO NFSU2_DRAW_DIST NFSU2_DRAW_BUDGET NFSU2_LANG NFSU2_HALF_REFLECT NFSU2_DISTANT_AI_RATE NFSU2_DISTANT_AI_DIST NFSU2_AI_CAR_DETAIL NFSU2_TRAFFIC_DETAIL NFSU2_AI_MAX_MODELS NFSU2_TRAFFIC_MAX_MODELS NFSU2_AI_LOD_PX NFSU2_PLAYER_LOD_PX
-for v in NFSU2_ASPECT NFSU2_RENDER_SCALE NFSU2_RENDER NFSU2_SCREEN NFSU2_ROTATE NFSU2_SHOW_FPS NFSU2_CROWD NFSU2_PARTICLES NFSU2_PARTICLES_PRESET NFSU2_PARTICLES_DENSITY NFSU2_PARTICLES_MAX_FRAME NFSU2_PARTICLES_MAX_QUADS NFSU2_PARTICLES_BATCH NFSU2_PARTICLES_SCALE NFSU2_PARTICLES_STYLE NFSU2_PARTICLES_ALPHA NFSU2_PARTICLES_NEAR_CULL NFSU2_PARTICLES_OPAQUE NFSU2_PARTICLES_AI NFSU2_PARTICLES_AI_DIST NFSU2_PARTICLES_RAIN NFSU2_PARTICLES_PRIORITY NFSU2_PARTICLES_ALWAYSON NFSU2_PARTICLES_LOG NFSU2_AI_HI_LOD_COUNT NFSU2_AI_HI_LOD_DIST NFSU2_AI_FAR_LOD_PX NFSU2_AI_SHADOW NFSU2_AI_REFLECT NFSU2_VBO_STREAM NFSU2_SUBTITLES NFSU2_SKIP_INTRO NFSU2_ATTRACT_MODE NFSU2_DEBUG_CAMERA; do
+for v in NFSU2_ASPECT NFSU2_RENDER_SCALE NFSU2_RENDER NFSU2_SCREEN NFSU2_ROTATE NFSU2_SHOW_FPS NFSU2_CROWD NFSU2_PARTICLES NFSU2_PARTICLES_PRESET NFSU2_PARTICLES_DENSITY NFSU2_PARTICLES_MAX_FRAME NFSU2_PARTICLES_MAX_QUADS NFSU2_PARTICLES_BATCH NFSU2_PARTICLES_SCALE NFSU2_PARTICLES_STYLE NFSU2_PARTICLES_ALPHA NFSU2_PARTICLES_NEAR_CULL NFSU2_PARTICLES_OPAQUE NFSU2_PARTICLES_AI NFSU2_PARTICLES_AI_DIST NFSU2_PARTICLES_RAIN NFSU2_FORCE_RAIN NFSU2_RAIN_DENSITY NFSU2_STRETCH_RECT NFSU2_STRETCH_RATE NFSU2_ASYNC_STRETCH NFSU2_PARTICLES_PRIORITY NFSU2_PARTICLES_ALWAYSON NFSU2_PARTICLES_LOG NFSU2_AI_HI_LOD_COUNT NFSU2_AI_HI_LOD_DIST NFSU2_AI_FAR_LOD_PX NFSU2_AI_SHADOW NFSU2_AI_REFLECT NFSU2_VBO_STREAM NFSU2_SUBTITLES NFSU2_SKIP_INTRO NFSU2_ATTRACT_MODE NFSU2_DEBUG_CAMERA; do
   eval "[ -n \"\${$v:-}\" ] && export $v"
 done
 # HUD layout table of ThirteenAG's widescreen fix (MIT, see widescreen/LICENSE), used on wide screens
 # unless the game folder has its own scripts/NFSUnderground2.WidescreenFix.dat.
 export NFSU2_WIDESCREEN_DAT="$GAMEDIR/widescreen/NFSUnderground2.WidescreenFix.dat"
 
-COMMON="NotFirstTime=1;g_MotionBlurEnable=0;g_LightStreaksEnable=0;g_DepthOfFieldEnable=0;g_OverBrightEnable=0;g_BleachByPassEnable=0;g_FSAALevel=0;g_RainEnable=0;g_RacingResolution=0;g_VSyncOn=0;g_CarDamageEnable=0"
+# Per-preset rain defaults when unset in nfsu2.cfg
+case "$NFSU2_GRAPHICS" in
+  potato_2|potato_3)
+    [ -z "${NFSU2_RAIN_DENSITY:-}" ] && NFSU2_RAIN_DENSITY=0
+    [ -z "${NFSU2_STRETCH_RATE:-}" ] && NFSU2_STRETCH_RATE=4
+    ;;
+  potato_1|performance)
+    [ -z "${NFSU2_RAIN_DENSITY:-}" ] && NFSU2_RAIN_DENSITY=30
+    [ -z "${NFSU2_STRETCH_RATE:-}" ] && NFSU2_STRETCH_RATE=4
+    ;;
+  quality)
+    [ -z "${NFSU2_RAIN_DENSITY:-}" ] && NFSU2_RAIN_DENSITY=100
+    [ -z "${NFSU2_STRETCH_RATE:-}" ] && NFSU2_STRETCH_RATE=4
+    ;;
+  *)
+    [ -z "${NFSU2_RAIN_DENSITY:-}" ] && NFSU2_RAIN_DENSITY=50
+    [ -z "${NFSU2_STRETCH_RATE:-}" ] && NFSU2_STRETCH_RATE=4
+    ;;
+esac
+export NFSU2_RAIN_DENSITY NFSU2_STRETCH_RATE
+COMMON="NotFirstTime=1;g_MotionBlurEnable=0;g_LightStreaksEnable=0;g_DepthOfFieldEnable=0;g_OverBrightEnable=0;g_BleachByPassEnable=0;g_FSAALevel=0;g_RacingResolution=0;g_VSyncOn=0;g_CarDamageEnable=0"
 case "$NFSU2_GRAPHICS" in
   potato_1)
-    PROFILE="g_PerformanceLevel=0;g_TextureFiltering=0;g_CarEnvironmentMapEnable=0;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=0;g_CarHeadlightEnable=1;g_CarLightingEnable=0;g_CrowdEnable=0;g_RoadReflectionEnable=0;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=0;g_AnimatedTextureEnable=0;g_ParticleSystemEnable=0;g_WorldLodLevel=0;g_CarLodLevel=0;g_TintingEnable=0" ;;
+    PROFILE="g_PerformanceLevel=0;g_TextureFiltering=0;g_CarEnvironmentMapEnable=0;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=0;g_CarHeadlightEnable=1;g_CarLightingEnable=0;g_CrowdEnable=0;g_RoadReflectionEnable=1;g_RainEnable=1;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=0;g_AnimatedTextureEnable=0;g_ParticleSystemEnable=0;g_WorldLodLevel=0;g_CarLodLevel=0;g_TintingEnable=0" ;;
   potato_2|potato_3)
-    PROFILE="g_PerformanceLevel=0;g_TextureFiltering=0;g_CarEnvironmentMapEnable=0;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=0;g_CarHeadlightEnable=0;g_CarLightingEnable=0;g_CrowdEnable=0;g_RoadReflectionEnable=0;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=0;g_AnimatedTextureEnable=0;g_ParticleSystemEnable=0;g_WorldLodLevel=0;g_CarLodLevel=0;g_TintingEnable=0" ;;
+    PROFILE="g_PerformanceLevel=0;g_TextureFiltering=0;g_CarEnvironmentMapEnable=0;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=0;g_CarHeadlightEnable=0;g_CarLightingEnable=0;g_CrowdEnable=0;g_RoadReflectionEnable=0;g_RainEnable=0;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=0;g_AnimatedTextureEnable=0;g_ParticleSystemEnable=0;g_WorldLodLevel=0;g_CarLodLevel=0;g_TintingEnable=0" ;;
   performance)
-    PROFILE="g_PerformanceLevel=1;g_TextureFiltering=1;g_CarEnvironmentMapEnable=0;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=1;g_CarHeadlightEnable=1;g_CarLightingEnable=1;g_CrowdEnable=0;g_RoadReflectionEnable=0;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=0;g_AnimatedTextureEnable=1;g_ParticleSystemEnable=0;g_WorldLodLevel=0;g_CarLodLevel=0;g_TintingEnable=0" ;;
+    PROFILE="g_PerformanceLevel=1;g_TextureFiltering=1;g_CarEnvironmentMapEnable=0;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=1;g_CarHeadlightEnable=1;g_CarLightingEnable=1;g_CrowdEnable=0;g_RoadReflectionEnable=0;g_RainEnable=1;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=0;g_AnimatedTextureEnable=1;g_ParticleSystemEnable=0;g_WorldLodLevel=0;g_CarLodLevel=0;g_TintingEnable=0" ;;
   quality)
-    PROFILE="g_PerformanceLevel=3;g_TextureFiltering=2;g_CarEnvironmentMapEnable=1;g_CarEnvironmentMapUpdateData=1;g_CarShadowEnable=1;g_CarHeadlightEnable=1;g_CarLightingEnable=1;g_CrowdEnable=1;g_RoadReflectionEnable=1;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=1;g_AnimatedTextureEnable=1;g_ParticleSystemEnable=1;g_WorldLodLevel=3;g_CarLodLevel=1;g_TintingEnable=1" ;;
+    PROFILE="g_PerformanceLevel=3;g_TextureFiltering=2;g_CarEnvironmentMapEnable=1;g_CarEnvironmentMapUpdateData=1;g_CarShadowEnable=1;g_CarHeadlightEnable=1;g_CarLightingEnable=1;g_CrowdEnable=1;g_RoadReflectionEnable=1;g_RainEnable=1;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=1;g_AnimatedTextureEnable=1;g_ParticleSystemEnable=1;g_WorldLodLevel=3;g_CarLodLevel=1;g_TintingEnable=1" ;;
   *)
-    PROFILE="g_PerformanceLevel=2;g_TextureFiltering=1;g_CarEnvironmentMapEnable=1;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=1;g_CarHeadlightEnable=1;g_CarLightingEnable=1;g_CrowdEnable=0;g_RoadReflectionEnable=0;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=1;g_AnimatedTextureEnable=1;g_ParticleSystemEnable=1;g_WorldLodLevel=1;g_CarLodLevel=0;g_TintingEnable=0" ;;
+    PROFILE="g_PerformanceLevel=2;g_TextureFiltering=1;g_CarEnvironmentMapEnable=1;g_CarEnvironmentMapUpdateData=0;g_CarShadowEnable=1;g_CarHeadlightEnable=1;g_CarLightingEnable=1;g_CrowdEnable=0;g_RoadReflectionEnable=0;g_RainEnable=1;g_FogEnable=1;g_HorizonFogEnable=1;g_LightGlowEnable=1;g_AnimatedTextureEnable=1;g_ParticleSystemEnable=1;g_WorldLodLevel=1;g_CarLodLevel=0;g_TintingEnable=0" ;;
 esac
 if [ "$NFSU2_GPU_EXTRAS" = "ab" ]; then
   if [ -f "$GAMEDIR/.gpu_extras_on" ]; then NFSU2_GPU_EXTRAS=0; rm -f "$GAMEDIR/.gpu_extras_on"

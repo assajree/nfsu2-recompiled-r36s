@@ -213,6 +213,8 @@ void execDevice(const Cmd& c){
     switch(c.method){
     case 17:d->Present(static_cast<const RECT*>(c.p0),static_cast<const RECT*>(c.p1),reinterpret_cast<HWND>(c.obj2),nullptr);
         presentsDone.fetch_add(1,std::memory_order_release);{std::lock_guard<std::mutex> l(doneMutex);}doneCv.notify_all();break;
+    case 34:{const uint64_t dp=uint64_t(a[6])|(uint64_t(a[7])<<32);
+        d->StretchRect(static_cast<IDirect3DSurface9*>(c.obj2),static_cast<const RECT*>(c.p0),reinterpret_cast<IDirect3DSurface9*>(dp),static_cast<const RECT*>(c.p1),static_cast<D3DTEXTUREFILTERTYPE>(a[5]));break;}
     case 37:d->SetRenderTarget(a[1],static_cast<IDirect3DSurface9*>(c.obj2));break;
     case 39:d->SetDepthStencilSurface(static_cast<IDirect3DSurface9*>(c.obj2));break;
     case 41:d->BeginScene();break;
@@ -609,6 +611,17 @@ __attribute__((always_inline)) inline bool queueDeviceCall(uint32_t method,const
     for(int i=0;i<9;++i)c.a[i]=args[i];
         switch(method){
         case 3:*count=1;return true;  // TestCooperativeLevel: never lost here (was a synchronous call every frame)
+        case 34:{static const bool asyncStretch=[]{const char* e=std::getenv("NFSU2_ASYNC_STRETCH");return !(e&&e[0]=='0');}();
+            if(!asyncStretch)return false;
+            auto src=cachedNative<IDirect3DSurface9>(args[1]);
+            auto dst=cachedNative<IDirect3DSurface9>(args[3]);
+            if(!src||!dst)return false;
+            *count=6;c.obj2=src;
+            const uint64_t dp=reinterpret_cast<uint64_t>(dst);
+            c.a[6]=uint32_t(dp);c.a[7]=uint32_t(dp>>32);
+            c.p0=args[2]?copyData(pointer(args[2]),sizeof(RECT)):nullptr;
+            c.p1=args[4]?copyData(pointer(args[4]),sizeof(RECT)):nullptr;
+            break;}
         case 37:*count=3;c.obj2=cachedNative<IDirect3DSurface9>(args[2]);break;
         case 39:*count=2;c.obj2=cachedNative<IDirect3DSurface9>(args[1]);break;
         case 41:case 42:*count=1;break;
