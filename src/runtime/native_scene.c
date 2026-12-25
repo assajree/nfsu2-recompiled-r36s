@@ -510,9 +510,25 @@ static int sceneObject(uint32_t self, uint32_t objIdx, uint32_t view, uint32_t v
         if (g_potato_near_dist <= 0.0f || d2 <= nearD * nearD) {
             model = M32(info + 0x34);
             if (!model) model = M32(info + 0x38);
+            if (!model) {
+                model = M32(info + 0x30);
+                if (model) {
+                    static uint32_t s_lod0Fallback = 0;
+                    if (s_lod0Fallback++ < 8)
+                        printf("[NFSU2 POTATO] LOD0 fallback (no 0x34/0x38): info=%08x model=%08x rad=%.1f\n", info, model, rad);
+                }
+            }
         } else {
             model = M32(info + 0x38);
             if (!model) model = M32(info + 0x34);
+            if (!model) {
+                model = M32(info + 0x30);
+                if (model) {
+                    static uint32_t s_lod0FallbackFar = 0;
+                    if (s_lod0FallbackFar++ < 8)
+                        printf("[NFSU2 POTATO] LOD0 far fallback (no 0x38/0x34): info=%08x model=%08x rad=%.1f\n", info, model, rad);
+                }
+            }
         }
     } else {
         if (pix < 0x11) return 1;

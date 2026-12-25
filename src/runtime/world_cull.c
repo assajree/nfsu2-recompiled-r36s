@@ -33,14 +33,27 @@ static int validGuest(uint32_t va) { return va >= 0x400000u && va < 0x30000000u;
 
 /* Per-solid bounding sphere (object space), computed once from its CPU vertex copy. */
 #define BSLOTS 8192
-typedef struct { uint32_t solid, data; float c[3], r; int ok; } Bound;
+typedef struct { uint32_t solid, data, size, n, v0, v1, v2; float c[3], r; int ok; } Bound;
 static Bound bounds[BSLOTS];
 static const Bound* solidBound(uint32_t solid) {
     Bound* b = &bounds[(solid >> 3) & (BSLOTS - 1)];
     const uint32_t data = M32(solid + 0x28);
-    if (b->solid == solid && b->data == data) return b;
-    b->solid = solid; b->data = data; b->ok = 0;
     const uint32_t size = M32(solid + 0x30), n = M32(solid + 0x34);
+    uint32_t v0 = 0, v1 = 0, v2 = 0;
+    const int hasFirst = validGuest(data) && n && size >= 12;
+    if (hasFirst) {
+        v0 = M32(data); v1 = M32(data + 4); v2 = M32(data + 8);
+    }
+    if (b->solid == solid && b->data == data && b->size == size && b->n == n &&
+        b->v0 == v0 && b->v1 == v1 && b->v2 == v2) return b;
+    if (b->ok && b->solid == solid && b->data == data) {
+        static uint32_t s_staleHits = 0;
+        if (s_staleHits++ < 12)
+            printf("[NFSU2 CULL] invalidated stale solidBound: solid=%08x data=%08x old(n=%u,size=%u) new(n=%u,size=%u)\n",
+                   solid, data, b->n, b->size, n, size);
+    }
+    b->solid = solid; b->data = data; b->size = size; b->n = n;
+    b->v0 = v0; b->v1 = v1; b->v2 = v2; b->ok = 0;
     if (!validGuest(data) || !n || size < n * 12 || size % n || size / n > 256) return b;
     const uint32_t stride = size / n;
     float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
