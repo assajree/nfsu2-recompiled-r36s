@@ -212,6 +212,51 @@ void sub_00440EA0(void) {
 static int capItems = 0;   /* verify of sub_005C5600: record the item calls */
 static uint32_t capList[CAP_MAX][9]; static int capN;
 static uint32_t capDbg[CAP_MAX][3];   /* verify diagnostics: blend/type/flag/k, sel, s before the last rules */
+extern volatile int g_nfsInCarQueue;
+static struct { uint32_t it; uint32_t gen; } g_carItems[2048];
+static uint32_t g_carItemGen = 1u;
+static inline uint32_t carItemHash(uint32_t it) {
+    return ((it * 2654435761u) >> 21) & 2047u;
+}
+void nfs_car_items_reset(void) {
+    if (++g_carItemGen == 0u) {
+        memset(g_carItems, 0, sizeof g_carItems);
+        g_carItemGen = 1u;
+    }
+}
+static inline void markCarItem(uint32_t it) {
+    const uint32_t g = g_carItemGen;
+    const uint32_t h = carItemHash(it);
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t slot = (h + (uint32_t)i) & 2047u;
+        if (g_carItems[slot].gen != g || g_carItems[slot].it == it) {
+            g_carItems[slot].it = it;
+            g_carItems[slot].gen = g;
+            return;
+        }
+    }
+}
+static inline void unmarkCarItem(uint32_t it) {
+    const uint32_t g = g_carItemGen;
+    const uint32_t h = carItemHash(it);
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t slot = (h + (uint32_t)i) & 2047u;
+        if (g_carItems[slot].gen == g && g_carItems[slot].it == it) {
+            g_carItems[slot].gen = 0u;
+            return;
+        }
+    }
+}
+int nfs_is_car_item(uint32_t it) {
+    const uint32_t g = g_carItemGen;
+    const uint32_t h = carItemHash(it);
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t slot = (h + (uint32_t)i) & 2047u;
+        if (g_carItems[slot].gen == g && g_carItems[slot].it == it) return 1;
+    }
+    return 0;
+}
+
 static void addItemNative(const uint32_t* a) {
     const uint32_t solid = a[0], shader = a[3], mat = a[4];
     const uint32_t matData = M32(mat);
@@ -229,6 +274,8 @@ static void addItemNative(const uint32_t* a) {
     }
     const uint32_t grp = M32(matData + 0x1C);
     const uint32_t it = poolAlloc(M32(0x87091C));
+    if (g_nfsInCarQueue > 0) markCarItem(it);
+    else unmarkCarItem(it);
     W32(it + 0x10, a[1]); W32(it + 0x14, a[2]); W32(it + 0x1C, a[6]); W32(it + 0x20, a[7]);
     W32(it + 8, solid); W32(it + 0xC, 0); W32(it + 0x24, a[5]); W32(it + 0x18, shader); W32(it + 0x28, a[8]);
     const uint32_t tail = M32(grp + 0x1C);
@@ -249,7 +296,17 @@ void sub_005CE860(void) {
     const uint32_t matData = M32(a[4]), cur = M32(matData + 0x1C);
     const int needGroup = !cur || M32(cur + 0x14) != a[3];
     const uint32_t poolG = M32(0x870918), poolI = M32(0x87091C);
-    if ((needGroup && (!M32(poolG + 0x10) || poolG == poolI)) || !M32(poolI + 0x10)) { sub_005CE860_orig(); return; }
+    if ((needGroup && (!M32(poolG + 0x10) || poolG == poolI)) || !M32(poolI + 0x10)) {
+        sub_005CE860_orig();
+        if (g_nfsInCarQueue > 0) {
+            const uint32_t grp = M32(M32(a[4]) + 0x1C);
+            if (grp) {
+                const uint32_t tailIt = M32(grp + 0x1C);
+                if (tailIt && tailIt != grp + 0x18) markCarItem(tailIt);
+            }
+        }
+        return;
+    }
     if (m == 2) {
         nlog = 0;
         addItemNative(a);
@@ -450,7 +507,7 @@ static int sceneObject(uint32_t self, uint32_t objIdx, uint32_t view, uint32_t v
         static const int32_t minPix[4] = {0x11, 24, 30, 36};
         if (pix < minPix[potato]) return 1;
         const double nearD = (double)g_potato_near_dist + (double)rad;
-        if (d2 <= nearD * nearD) {
+        if (g_potato_near_dist <= 0.0f || d2 <= nearD * nearD) {
             model = M32(info + 0x34);
             if (!model) model = M32(info + 0x38);
         } else {

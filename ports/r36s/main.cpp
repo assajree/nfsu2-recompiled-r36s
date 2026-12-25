@@ -38,6 +38,12 @@ int getD3D9ToonBands();                                  // d3d9_gles.cpp
 const char* getD3D9ToonStyleName();                      // d3d9_gles.cpp
 int cycleD3D9ToonStyle(int dir);                         // d3d9_gles.cpp
 int cycleD3D9ToonBands(int dir);                         // d3d9_gles.cpp
+const char* getD3D9ToonWorldName();                      // d3d9_gles.cpp
+int cycleD3D9ToonWorld();                                // d3d9_gles.cpp
+const char* getD3D9OutlineName();                        // d3d9_gles.cpp
+int cycleD3D9OutlineMode();                              // d3d9_gles.cpp
+const char* getD3D9OutlineWidthName();                   // d3d9_gles.cpp
+int cycleD3D9OutlineWidth();                             // d3d9_gles.cpp
 extern "C" int nfs_cycle_player_lod_px(void);            // hud_half.c
 
 namespace {
@@ -548,6 +554,10 @@ int main(int argc, char** argv) {
     setGuestFrameLimit(config.frameLimit);
     setGuestLanguage(config.language.c_str());
     setGuestWidescreen(config.widescreen);
+#if defined(NFS_R36S) && (NFS_EXE_VARIANT == NFS_EXE_V10)
+    extern "C" void nfs_set_gamedata_dir(const char* dir);
+    nfs_set_gamedata_dir(config.gameDir.c_str());
+#endif
 
     // Start guest boot thread
     std::string exePath = config.gameDir + "/SPEED2.EXE";
@@ -803,6 +813,36 @@ int main(int argc, char** argv) {
                     if (down) {
                         const char* n = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(event.cbutton.button));
                         std::printf("[NFSU2 PAD] %s\n", n ? n : "?");
+                    }
+                    // R2 + physical Y (Left / b3 -> SDL X): cycle World Toon (SOFT -> FULL -> OFF).
+                    if (g_r2Held && event.cbutton.button == SDL_CONTROLLER_BUTTON_X) {
+                        if (down) {
+                            cycleD3D9ToonWorld();
+                            char msg[48];
+                            std::snprintf(msg, sizeof msg, "WORLD TOON: %s", getD3D9ToonWorldName());
+                            showD3D9OsdToast(msg, 2000);
+                        }
+                        break;
+                    }
+                    // R2 + physical X (Top / b2 -> SDL Y): cycle Ink Outline (OFF -> SOFT -> CAR HULL -> CAR STENCIL).
+                    if (g_r2Held && event.cbutton.button == SDL_CONTROLLER_BUTTON_Y) {
+                        if (down) {
+                            cycleD3D9OutlineMode();
+                            char msg[48];
+                            std::snprintf(msg, sizeof msg, "OUTLINE: %s", getD3D9OutlineName());
+                            showD3D9OsdToast(msg, 2000);
+                        }
+                        break;
+                    }
+                    // R2 + physical A (Right / b1 -> SDL B): cycle Outline Width (1=THIN .. 5=BOLD).
+                    if (g_r2Held && event.cbutton.button == SDL_CONTROLLER_BUTTON_B) {
+                        if (down) {
+                            const int w = cycleD3D9OutlineWidth();
+                            char msg[48];
+                            std::snprintf(msg, sizeof msg, "OUTLINE WIDTH: %d (%s)", w, getD3D9OutlineWidthName());
+                            showD3D9OsdToast(msg, 2000);
+                        }
+                        break;
                     }
                     // R2 + D-Pad: live cartoon style (Left/Right) and band count (Up/Down, 0,2..16).
                     if (g_r2Held && (event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||

@@ -85,6 +85,7 @@ struct ShaderVariant {
     int float4Count = 0;
     int int4Count = 0;
     int boolCount = 0;
+    int wvpStartReg = -1;
     bool usesFog = false;
     bool valid = false;
 };
@@ -192,26 +193,44 @@ inline bool compileGLShader(GLenum type, const std::string& src, GLuint& out, co
     return true;
 }
 
-// Cel-shaded luminance quantization (NFSU2_TOON=0 off, 1->4 default, 2..8 bands).
-// Style via NFSU2_TOON_STYLE: lum (0, default) | posterize (1) | anime (2).
-// Packed into u_alphaTest.z (bands, 0 = off or 2D/UI) and u_alphaTest.w (style).
+// Cel-shaded luminance quantization (NFSU2_TOON=0 off, 1->4 default, 2..16 bands).
+// Style via NFSU2_TOON_STYLE: lum (0) | posterize (1) | anime (2) | modellista (3).
+// Packed into u_alphaTest.z (bands, 0 = off or 2D/UI/sky) and u_alphaTest.w (style; +10.0 = soft world mode).
 inline const char* toonGLSL() {
     return
         "\tif (u_alphaTest.z > 0.5) {\n"
-        "\t\tif (u_alphaTest.w > 0.5 && u_alphaTest.w < 1.5) {\n"
-        "\t\t\tgl_FragColor.rgb = (floor(clamp(gl_FragColor.rgb, 0.0, 0.9999) * u_alphaTest.z) + 0.5) / u_alphaTest.z;\n"
-        "\t\t} else if (u_alphaTest.w >= 1.5) {\n"
-        "\t\t\tfloat tn_lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));\n"
+        "\t\tfloat tn_sw = u_alphaTest.w;\n"
+        "\t\tbool tn_soft = (tn_sw >= 8.0);\n"
+        "\t\tif (tn_soft) tn_sw -= 10.0;\n"
+        "\t\tvec3 tn_orig = gl_FragColor.rgb;\n"
+        "\t\tvec3 tn_out = tn_orig;\n"
+        "\t\tif (tn_sw > 0.5 && tn_sw < 1.5) {\n"
+        "\t\t\ttn_out = (floor(clamp(tn_orig, 0.0, 0.9999) * u_alphaTest.z) + 0.5) / u_alphaTest.z;\n"
+        "\t\t} else if (tn_sw >= 1.5 && tn_sw < 2.5) {\n"
+        "\t\t\tfloat tn_lum = dot(tn_orig, vec3(0.299, 0.587, 0.114));\n"
         "\t\t\tfloat tn_s = clamp(tn_lum, 0.0, 0.9999) * u_alphaTest.z;\n"
-        "\t\t\tfloat tn_q = (floor(tn_s) + 0.25 + 0.5 * smoothstep(0.35, 0.65, fract(tn_s))) / u_alphaTest.z;\n"
-        "\t\t\tvec3 tn_col = gl_FragColor.rgb * (tn_q / max(tn_lum, 0.001));\n"
+        "\t\t\tfloat tn_t = tn_soft ? smoothstep(0.12, 0.88, fract(tn_s)) : smoothstep(0.35, 0.65, fract(tn_s));\n"
+        "\t\t\tfloat tn_q = (floor(tn_s) + 0.25 + 0.5 * tn_t) / u_alphaTest.z;\n"
+        "\t\t\tvec3 tn_col = tn_orig * (tn_q / max(tn_lum, 0.001));\n"
         "\t\t\tfloat tn_cl = dot(tn_col, vec3(0.299, 0.587, 0.114));\n"
-        "\t\t\tgl_FragColor.rgb = clamp(mix(vec3(tn_cl), tn_col, 1.4), 0.0, 1.0);\n"
+        "\t\t\ttn_out = clamp(mix(vec3(tn_cl), tn_col, tn_soft ? 1.25 : 1.4), 0.0, 1.0);\n"
+        "\t\t} else if (tn_sw >= 2.5) {\n"
+        "\t\t\tfloat tn_lum = dot(tn_orig, vec3(0.299, 0.587, 0.114));\n"
+        "\t\t\tfloat tn_s = clamp(tn_lum, 0.0, 0.9999) * u_alphaTest.z;\n"
+        "\t\t\tfloat tn_t = tn_soft ? smoothstep(0.12, 0.88, fract(tn_s)) : smoothstep(0.42, 0.58, fract(tn_s));\n"
+        "\t\t\tfloat tn_q = (floor(tn_s) + 0.20 + 0.60 * tn_t) / u_alphaTest.z;\n"
+        "\t\t\tvec3 tn_tint = mix(vec3(0.88, 0.92, 1.12), vec3(1.06, 1.03, 0.98), smoothstep(0.25, 0.70, tn_q));\n"
+        "\t\t\tvec3 tn_col = tn_orig * (tn_q / max(tn_lum, 0.001)) * tn_tint;\n"
+        "\t\t\tfloat tn_spec = tn_soft ? 0.0 : (smoothstep(0.72, 0.78, tn_lum) * 0.22);\n"
+        "\t\t\ttn_col += vec3(tn_spec);\n"
+        "\t\t\tfloat tn_cl = dot(tn_col, vec3(0.299, 0.587, 0.114));\n"
+        "\t\t\ttn_out = clamp(mix(vec3(tn_cl), tn_col, tn_soft ? 1.30 : 1.55), 0.0, 1.0);\n"
         "\t\t} else {\n"
-        "\t\t\tfloat tn_lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));\n"
+        "\t\t\tfloat tn_lum = dot(tn_orig, vec3(0.299, 0.587, 0.114));\n"
         "\t\t\tfloat tn_q = (floor(clamp(tn_lum, 0.0, 0.9999) * u_alphaTest.z) + 0.5) / u_alphaTest.z;\n"
-        "\t\t\tgl_FragColor.rgb = clamp(gl_FragColor.rgb * (tn_q / max(tn_lum, 0.001)), 0.0, 1.0);\n"
+        "\t\t\ttn_out = clamp(tn_orig * (tn_q / max(tn_lum, 0.001)), 0.0, 1.0);\n"
         "\t\t}\n"
+        "\t\tgl_FragColor.rgb = tn_soft ? mix(tn_orig, tn_out, 0.40) : tn_out;\n"
         "\t}\n";
 }
 
@@ -428,6 +447,25 @@ private:
             }
             mainBrace = src.find('{', src.find("void main()"));
             src.insert(mainBrace + 1, "\n" + prologue);
+            auto findPosDotReg = [&](const char* comp) -> int {
+                const std::string pat = std::string("vs_oPos.") + comp + " = dot(";
+                size_t p = src.find(pat);
+                if (p == std::string::npos) return -1;
+                size_t semi = src.find(';', p);
+                if (semi == std::string::npos) return -1;
+                size_t cpos = src.find("vs_c", p + pat.size());
+                if (cpos == std::string::npos || cpos >= semi) return -1;
+                cpos += 4;
+                if (cpos >= semi || src[cpos] < '0' || src[cpos] > '9') return -1;
+                return std::atoi(src.c_str() + cpos);
+            };
+            const int rx = findPosDotReg("x");
+            if (rx >= 0 && rx + 3 < kMaxFloatRegs &&
+                findPosDotReg("y") == rx + 1 &&
+                findPosDotReg("z") == rx + 2 &&
+                findPosDotReg("w") == rx + 3) {
+                v.wvpStartReg = rx;
+            }
         } else {
             // Texture coordinates at highp: Mali's mediump is fp16, which visibly snaps UVs on tiled
             // surfaces (roads, buildings). Colour maths can stay mediump.

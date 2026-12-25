@@ -998,10 +998,22 @@ static int bindBuffers(uint32_t it, int fast) {
     }
     return M32(strip + 0xC) && M32(solid + 0x34) < 0xFFFF;
 }
+extern int nfs_is_car_item(uint32_t it);
+extern void nfs_car_items_reset(void);
+static uint32_t g_lastCarTag = 0u;
+static inline void setCarTag(uint32_t wantCar, int fast) {
+    if (wantCar != g_lastCarTag) {
+        g_lastCarTag = wantCar;
+        const uint32_t dev = M32(0x870974);
+        const uint32_t tagArgs[3] = {dev, 0x7F000001u, wantCar};
+        if (fast) devFast(57, 3, tagArgs); else devMethod(57, 3, tagArgs);
+    }
+}
 static void drawItem(uint32_t it, int fast) {
     const uint32_t strip = M32(it + 8);
     const uint32_t solid = M32(M32(it + 0x10));
     const uint32_t dev = M32(0x870974);
+    setCarTag(nfs_is_car_item(it) ? 1u : 0u, fast);
     const uint32_t prims = M32(strip + 0xC) / 3;
     const uint32_t start = (uint32_t)((int32_t)(M32(strip + 0x34) - M32(solid + 0x18)) >> 1);
     const uint32_t a[7] = {dev, 4, 0, 0, M32(solid + 0x34), start, prims};
@@ -1036,6 +1048,7 @@ static void nativeItemFull(uint32_t it, RunState* rs, int keepOpen) {
         commitChangesCall(fx, 0);
         for (uint32_t p = 0; (int32_t)p < (int32_t)npasses; ++p) {
             { const uint32_t a[2] = {fx, p}; fxMethod(fx, 66, 2, a); }
+            setCarTag(nfs_is_car_item(it) ? 1u : 0u, 0);
             dev = M32(0x870974);
             { const uint32_t a[5] = {dev, 5, M32(strip) - 2, strip + 4, 0x18}; devMethod(83, 5, a); }
             { const uint32_t a[1] = {fx}; fxMethod(fx, 68, 1, a); }
@@ -1556,6 +1569,7 @@ static uint32_t drawInstancedRun(const XModel* x, uint32_t g, uint32_t it, const
         for (int j = 0; j < nregs; ++j) mulWx(W, x->xref[0][regs[j]], data + (i * (uint32_t)nregs + (uint32_t)j) * 4);
     }
     /* drawItem's DrawIndexedPrimitive: triangle list, base 0, min 0, vertex count, start index, primitives */
+    setCarTag(0u, 1);
     const uint32_t dip[6] = {4, 0, 0, M32(solid + 0x34), (uint32_t)((int32_t)(M32(strip + 0x34) - M32(solid + 0x18)) >> 1), M32(strip + 0xC) / 3};
     if (!nfsD3dDrawInstanced(dip, (uint32_t)nregs, regs, n, data)) { *refused = 1; return 0; }
     for (uint32_t i = 1; i < n; ++i) {
@@ -1727,6 +1741,7 @@ static void nativeFlush(void) {
         { const uint32_t fx = M32(shader + 0x20); const uint32_t a[1] = {fx}; fxMethod(fx, 69, 1, a); }
         M32(0x870910) = 0;
     }
+    setCarTag(0u, 1);
     M32(0x87094C) = 0;
 }
 static int g_nativeFlush = -1;
@@ -1911,10 +1926,12 @@ void sub_005CF150(void) {
             }
         }
         nativeFlush();
+        nfs_car_items_reset();
         g_ebx = ebx; g_esi = esi; g_edi = edi; g_ebp = ebp;
         g_esp += 4;  /* ret */
         return;
     }
     ++stFlushLifted;
     sub_005CF150_orig();
+    nfs_car_items_reset();
 }

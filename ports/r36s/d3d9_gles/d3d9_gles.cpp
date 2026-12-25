@@ -691,8 +691,208 @@ bool guestDrivingControls();
 
 int getD3D9ToonBands();
 int getD3D9ToonStyle();
+int getD3D9ToonWorld();
+int getD3D9OutlineMode();
+int getD3D9OutlineWidth();
 
 namespace d3d9_gles {
+
+static int g_3dDrawCount = 0;
+static int g_carDrawCount = 0;
+static bool g_outlineDoneThisFrame = false;
+static bool g_inCarRender = false;
+
+static void drawInkOutline(int fbW, int fbH, GLuint fbo, int mode) {
+    static GLuint s_prog = 0;
+    static GLint s_posLoc = -1, s_texLoc = -1, s_texelLoc = -1, s_paramsLoc = -1;
+    static GLuint s_tex = 0, s_halfFbo = 0, s_vbo = 0;
+    static int s_texW = 0, s_texH = 0;
+    static bool s_failed = false;
+    using BlitFn = void (GL_APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+    static BlitFn s_blit = nullptr;
+    static bool s_blitChecked = false;
+    if (s_failed || fbW <= 0 || fbH <= 0) return;
+
+    if (!s_blitChecked) {
+        s_blitChecked = true;
+        if (glesCaps().es3) {
+            s_blit = reinterpret_cast<BlitFn>(SDL_GL_GetProcAddress("glBlitFramebuffer"));
+        }
+    }
+
+    if (!s_prog) {
+        const char* vsSrc =
+            "#version 100\n"
+            "attribute vec2 a_pos;\n"
+            "varying highp vec2 v_uv;\n"
+            "void main() {\n"
+            "    v_uv = a_pos * 0.5 + 0.5;\n"
+            "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+            "}\n";
+        const char* fsSrc =
+            "#version 100\n"
+            "precision mediump float;\n"
+            "uniform sampler2D u_tex;\n"
+            "uniform highp vec2 u_texel;\n"
+            "uniform vec3 u_params;\n"
+            "varying highp vec2 v_uv;\n"
+            "void main() {\n"
+            "    vec3 cL = texture2D(u_tex, v_uv - vec2(u_texel.x, 0.0)).rgb;\n"
+            "    vec3 cR = texture2D(u_tex, v_uv + vec2(u_texel.x, 0.0)).rgb;\n"
+            "    vec3 cD = texture2D(u_tex, v_uv - vec2(0.0, u_texel.y)).rgb;\n"
+            "    vec3 cU = texture2D(u_tex, v_uv + vec2(0.0, u_texel.y)).rgb;\n"
+            "    vec3 d = abs(cR - cL) + abs(cU - cD);\n"
+            "    float e = max(dot(d, vec3(0.299, 0.587, 0.114)), 0.65 * max(d.r, max(d.g, d.b)));\n"
+            "    float a = smoothstep(u_params.x, u_params.y, e) * u_params.z;\n"
+            "    if (a < 0.01) discard;\n"
+            "    gl_FragColor = vec4(0.04, 0.03, 0.07, a);\n"
+            "}\n";
+        GLuint vs = 0, fs = 0;
+        if (!compileGLShader(GL_VERTEX_SHADER, vsSrc, vs, "outline VS") ||
+            !compileGLShader(GL_FRAGMENT_SHADER, fsSrc, fs, "outline PS")) {
+            if (vs) glDeleteShader(vs);
+            if (fs) glDeleteShader(fs);
+            s_failed = true;
+            return;
+        }
+        s_prog = glCreateProgram();
+        glAttachShader(s_prog, vs);
+        glAttachShader(s_prog, fs);
+        glLinkProgram(s_prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        GLint ok = 0;
+        glGetProgramiv(s_prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            glDeleteProgram(s_prog);
+            s_prog = 0;
+            s_failed = true;
+            return;
+        }
+        s_posLoc = glGetAttribLocation(s_prog, "a_pos");
+        s_texLoc = glGetUniformLocation(s_prog, "u_tex");
+        s_texelLoc = glGetUniformLocation(s_prog, "u_texel");
+        s_paramsLoc = glGetUniformLocation(s_prog, "u_params");
+        static const float kQuad[8] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
+        glGenBuffers(1, &s_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+    }
+
+    GLint prevFbo = 0, prevProg = 0, prevActive = 0, prevTex = 0, prevArray = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArray);
+    const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+    const GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+    const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prevDepthMask = GL_TRUE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+
+    const bool useBlit = (s_blit != nullptr);
+    const int useHalf = (useBlit && mode != 3) ? 1 : 0;
+    const int tw = useHalf ? std::max(1, fbW / 2) : fbW;
+    const int th = useHalf ? std::max(1, fbH / 2) : fbH;
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    if (!s_tex || s_texW != tw || s_texH != th) {
+        if (!s_tex) glGenTextures(1, &s_tex);
+        glBindTexture(GL_TEXTURE_2D, s_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (useBlit) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            if (!s_halfFbo) glGenFramebuffers(1, &s_halfFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, s_halfFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_tex, 0);
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, tw, th, 0);
+        }
+        s_texW = tw;
+        s_texH = th;
+    }
+
+    if (useBlit) {
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, fbo);
+        glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, s_halfFbo);
+        s_blit(0, 0, fbW, fbH, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, useHalf ? GL_LINEAR : GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glBindTexture(GL_TEXTURE_2D, s_tex);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glBindTexture(GL_TEXTURE_2D, s_tex);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, tw, th);
+    }
+
+    glViewport(0, 0, fbW, fbH);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    const GLboolean prevStencil = glIsEnabled(GL_STENCIL_TEST);
+    if (mode == 3) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_EQUAL, 1, 0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    } else {
+        glDisable(GL_STENCIL_TEST);
+    }
+
+    glUseProgram(s_prog);
+    glUniform1i(s_texLoc, 0);
+    const int wIdx = std::max(0, std::min(4, ::getD3D9OutlineWidth() - 1));
+    if (mode == 3) {
+        static constexpr float kStStep[5] = {0.75f, 1.00f, 1.25f, 1.65f, 2.10f};
+        static constexpr float kStP[5][3] = {
+            {0.20f, 0.38f, 0.85f},
+            {0.16f, 0.34f, 0.90f},
+            {0.13f, 0.28f, 0.92f},
+            {0.10f, 0.22f, 0.95f},
+            {0.08f, 0.18f, 0.98f},
+        };
+        glUniform2f(s_texelLoc, kStStep[wIdx] / static_cast<float>(tw), kStStep[wIdx] / static_cast<float>(th));
+        glUniform3f(s_paramsLoc, kStP[wIdx][0], kStP[wIdx][1], kStP[wIdx][2]);
+    } else {
+        static constexpr float kSoftStep[5] = {0.55f, 0.65f, 0.75f, 0.95f, 1.20f};
+        glUniform2f(s_texelLoc, kSoftStep[wIdx] / static_cast<float>(tw), kSoftStep[wIdx] / static_cast<float>(th));
+        glUniform3f(s_paramsLoc, 0.08f, 0.20f, 0.75f);
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+    glEnableVertexAttribArray(static_cast<GLuint>(s_posLoc));
+    glVertexAttribPointer(static_cast<GLuint>(s_posLoc), 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(static_cast<GLuint>(s_posLoc));
+
+    static int s_lastLoggedMode = -1;
+    if (mode != s_lastLoggedMode) {
+        s_lastLoggedMode = mode;
+        std::printf("[D3D9 OUTLINE] active mode=%d half=%d tex=%dx%d fb=%dx%d fbo=%u err=0x%X\n",
+                    mode, useHalf, tw, th, fbW, fbH, fbo, glGetError());
+    }
+
+    if (prevStencil) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    glActiveTexture(static_cast<GLenum>(prevActive));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArray));
+    glUseProgram(static_cast<GLuint>(prevProg));
+    glDepthMask(prevDepthMask);
+    if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+}
 
 // =============================================================================
 // IDirect3D9GLES
@@ -2033,6 +2233,19 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
         }
         (void)glAcc;
     }
+    if (!d3d9_gles::g_outlineDoneThisFrame && d3d9_gles::g_3dDrawCount >= 40) {
+        const int outlineMode = ::getD3D9OutlineMode();
+        if (outlineMode == 1 || (outlineMode == 3 && d3d9_gles::g_carDrawCount > 0)) {
+            d3d9_gles::g_outlineDoneThisFrame = true;
+            bindDefaultVao();
+            const UINT ow = m_presentParams.BackBufferWidth ? m_presentParams.BackBufferWidth : 640;
+            const UINT oh = m_presentParams.BackBufferHeight ? m_presentParams.BackBufferHeight : 480;
+            d3d9_gles::drawInkOutline(static_cast<int>(ow), static_cast<int>(oh), m_bbFbo, outlineMode);
+            m_currentProgram = nullptr;
+            for (bool& e : m_attribEnabled) e = false;
+            m_fboDirty = true;
+        }
+    }
     if (vkbd::state().visible.load()) {
         bindDefaultVao();
         const UINT w = m_presentParams.BackBufferWidth ? m_presentParams.BackBufferWidth : 640;
@@ -2052,6 +2265,10 @@ STDMETHODIMP IDirect3DDevice9GLES::Present(const RECT* pSourceRect, const RECT* 
         for (bool& e : m_attribEnabled) e = false;
         m_fboDirty = true;
     }
+    d3d9_gles::g_3dDrawCount = 0;
+    d3d9_gles::g_carDrawCount = 0;
+    d3d9_gles::g_outlineDoneThisFrame = false;
+    d3d9_gles::g_inCarRender = false;
     {
         bool showToast = false;
         {
@@ -2656,6 +2873,9 @@ STDMETHODIMP IDirect3DDevice9GLES::Clear(DWORD Count, const D3DRECT* pRects, DWO
     if ((Flags & D3DCLEAR_STENCIL) && m_currentDepthBuffer) {
         glClearStencil(static_cast<GLint>(Stencil));
         mask |= GL_STENCIL_BUFFER_BIT;
+    } else if (!m_rtFlip && m_currentDepthBuffer && (Flags & D3DCLEAR_ZBUFFER) && ::getD3D9OutlineMode() == 3) {
+        glClearStencil(0);
+        mask |= GL_STENCIL_BUFFER_BIT;
     }
     if (!mask) return D3D_OK;
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2746,6 +2966,10 @@ STDMETHODIMP IDirect3DDevice9GLES::GetViewport(D3DVIEWPORT9* pViewport) {
 // =============================================================================
 
 STDMETHODIMP IDirect3DDevice9GLES::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) {
+    if (static_cast<uint32_t>(State) == 0x7F000001u) {
+        g_inCarRender = (Value != 0);
+        return D3D_OK;
+    }
     if (State >= kMaxRS) return D3D_OK;
     if (m_recording) { m_recording->rs[State] = Value; return D3D_OK; }
     m_rs[State] = Value;
@@ -3350,6 +3574,12 @@ void IDirect3DDevice9GLES::applyRenderStates() {
             glStencilFuncSeparate(GL_BACK, convertCompareFunc(static_cast<D3DCMPFUNC>(m_rs[D3DRS_STENCILFUNC])), ref, mask);
             glStencilOpSeparate(GL_BACK, glStencilOpFor(m_rs[D3DRS_STENCILFAIL]), glStencilOpFor(m_rs[D3DRS_STENCILZFAIL]), glStencilOpFor(m_rs[D3DRS_STENCILPASS]));
         }
+    } else if (!m_rtFlip && ::getD3D9OutlineMode() == 3 && m_currentDepthBuffer &&
+               m_rs[D3DRS_ZENABLE] && m_rs[D3DRS_ZWRITEENABLE]) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilMask(0xFF);
+        glStencilFunc(GL_ALWAYS, g_inCarRender ? 1 : 0, 0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     } else {
         glDisable(GL_STENCIL_TEST);
     }
@@ -3450,6 +3680,34 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
     for (const auto& e : elems) {
         if (e.Stream == 0xFF) break;
         if (e.Usage == D3DDECLUSAGE_POSITIONT) hasPositionT = true;
+    }
+
+    const bool is3DOpaque = !hasPositionT && (upData == nullptr) && m_rs[D3DRS_ZENABLE] && m_rs[D3DRS_ZWRITEENABLE];
+    const bool isUIForOutline = hasPositionT || (upData != nullptr && !m_rs[D3DRS_ZENABLE]);
+    if (!m_rtFlip) {
+        const int outlineMode = ::getD3D9OutlineMode();
+        if (is3DOpaque) {
+            ++g_3dDrawCount;
+            if (g_inCarRender) ++g_carDrawCount;
+        } else if (isUIForOutline && g_3dDrawCount >= 40 && !g_outlineDoneThisFrame) {
+            if (outlineMode == 1 || (outlineMode == 3 && g_carDrawCount > 0)) {
+                g_outlineDoneThisFrame = true;
+                bindDefaultVao();
+                const UINT ow = m_presentParams.BackBufferWidth ? m_presentParams.BackBufferWidth : 640;
+                const UINT oh = m_presentParams.BackBufferHeight ? m_presentParams.BackBufferHeight : 480;
+                drawInkOutline(static_cast<int>(ow), static_cast<int>(oh), m_bbFbo, outlineMode);
+                static bool s_preUiLog = false;
+                if (!s_preUiLog) {
+                    s_preUiLog = true;
+                    std::printf("[D3D9 OUTLINE] pre-UI trigger count=%d car=%d posT=%d up=%d z=%u fbo=%u\n",
+                                g_3dDrawCount, g_carDrawCount, hasPositionT ? 1 : 0, upData ? 1 : 0, m_rs[D3DRS_ZENABLE], m_bbFbo);
+                }
+                m_currentProgram = nullptr;
+                for (bool& e : m_attribEnabled) e = false;
+                m_fboDirty = true;
+                bindRenderTarget();
+            }
+        }
     }
 
     // ---- vertex stage ----
@@ -3605,8 +3863,11 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
         }
         const bool isUIForToon = hasPositionT || (upData != nullptr) || !m_rs[D3DRS_ZENABLE] || !m_rs[D3DRS_ZWRITEENABLE];
         const int curBands = ::getD3D9ToonBands();
-        const float toonZ = (curBands > 0 && !isUIForToon) ? static_cast<float>(curBands) : 0.0f;
-        const float toonW = static_cast<float>(::getD3D9ToonStyle());
+        const int twMode = ::getD3D9ToonWorld();
+        const bool skipWorldToon = (!g_inCarRender && twMode == 0);
+        const bool softWorldToon = (!g_inCarRender && twMode == 1);
+        const float toonZ = (curBands > 0 && !isUIForToon && !skipWorldToon) ? static_cast<float>(curBands) : 0.0f;
+        const float toonW = static_cast<float>(::getD3D9ToonStyle()) + (softWorldToon ? 10.0f : 0.0f);
         if (lp->alphaTestLoc != -1 && (lp->lastAlpha[0] != f || lp->lastAlpha[1] != ref || lp->lastAlpha[2] != toonZ || lp->lastAlpha[3] != toonW)) {
             glUniform4f(lp->alphaTestLoc, f, ref, toonZ, toonW);
             lp->lastAlpha[0] = f;
@@ -4029,6 +4290,128 @@ STDMETHODIMP IDirect3DDevice9GLES::DrawIndexedPrimitive(D3DPRIMITIVETYPE Primiti
     glDrawElements(convertPrimitiveType(PrimitiveType), primitiveCountToVertexCount(PrimitiveType, PrimitiveCount),
                    i16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
                    reinterpret_cast<const void*>(static_cast<uintptr_t>(StartIndex * (i16 ? 2 : 4)))); }
+    if (!m_rtFlip && d3d9_gles::g_inCarRender && ::getD3D9OutlineMode() == 2 &&
+        m_boundVS && m_boundDecl && m_rs[D3DRS_ZENABLE] && m_rs[D3DRS_ZWRITEENABLE] &&
+        !m_rs[D3DRS_ALPHABLENDENABLE] && !m_rs[D3DRS_ALPHATESTENABLE]) {
+        const ShaderVariant* bv = m_boundVS->base();
+        const int wvpReg = bv ? bv->wvpStartReg : -1;
+        const D3DVERTEXELEMENT9* posEl = nullptr;
+        const D3DVERTEXELEMENT9* normEl = nullptr;
+        if (wvpReg >= 0) {
+            for (const auto& e : m_boundDecl->getElements()) {
+                if (e.Stream == 0xFF) break;
+                if (e.Usage == D3DDECLUSAGE_POSITION && e.UsageIndex == 0) posEl = &e;
+                else if (e.Usage == D3DDECLUSAGE_NORMAL && e.UsageIndex == 0) normEl = &e;
+            }
+        }
+        if (posEl && normEl && posEl->Type == D3DDECLTYPE_FLOAT3 && normEl->Type == D3DDECLTYPE_FLOAT3) {
+            static GLuint s_hullProg = 0;
+            static GLint s_hPos = -1, s_hNorm = -1, s_hWvp = -1, s_hThick = -1;
+            static bool s_hullFail = false;
+            if (!s_hullProg && !s_hullFail) {
+                const char* hvs =
+                    "#version 100\n"
+                    "attribute vec3 a_pos;\n"
+                    "attribute vec3 a_norm;\n"
+                    "uniform vec4 u_wvp[4];\n"
+                    "uniform float u_thick;\n"
+                    "void main() {\n"
+                    "    vec4 base = vec4(a_pos, 1.0);\n"
+                    "    float w = max(dot(u_wvp[3], base), 0.1);\n"
+                    "    float t = u_thick * clamp(w * 0.12, 0.5, 2.5);\n"
+                    "    float nl = length(a_norm);\n"
+                    "    vec3 n = (nl > 1e-5) ? (a_norm / nl) : vec3(0.0);\n"
+                    "    vec4 p = vec4(a_pos + n * t, 1.0);\n"
+                    "    vec4 clip = vec4(dot(u_wvp[0], p), dot(u_wvp[1], p), dot(u_wvp[2], p), dot(u_wvp[3], p));\n"
+                    "    clip.z = clip.z * 2.0 - clip.w;\n"
+                    "    gl_Position = clip;\n"
+                    "}\n";
+                const char* hfs =
+                    "#version 100\n"
+                    "precision mediump float;\n"
+                    "void main() { gl_FragColor = vec4(0.04, 0.03, 0.07, 1.0); }\n";
+                GLuint vs = 0, fs = 0;
+                if (compileGLShader(GL_VERTEX_SHADER, hvs, vs, "hull VS") &&
+                    compileGLShader(GL_FRAGMENT_SHADER, hfs, fs, "hull PS")) {
+                    s_hullProg = glCreateProgram();
+                    glAttachShader(s_hullProg, vs);
+                    glAttachShader(s_hullProg, fs);
+                    glLinkProgram(s_hullProg);
+                    glDeleteShader(vs);
+                    glDeleteShader(fs);
+                    GLint ok = 0;
+                    glGetProgramiv(s_hullProg, GL_LINK_STATUS, &ok);
+                    if (ok) {
+                        s_hPos = glGetAttribLocation(s_hullProg, "a_pos");
+                        s_hNorm = glGetAttribLocation(s_hullProg, "a_norm");
+                        s_hWvp = glGetUniformLocation(s_hullProg, "u_wvp");
+                        s_hThick = glGetUniformLocation(s_hullProg, "u_thick");
+                    } else {
+                        glDeleteProgram(s_hullProg);
+                        s_hullProg = 0;
+                        s_hullFail = true;
+                    }
+                } else {
+                    if (vs) glDeleteShader(vs);
+                    if (fs) glDeleteShader(fs);
+                    s_hullFail = true;
+                }
+            }
+            const StreamBinding& psb = m_streams[posEl->Stream];
+            const StreamBinding& nsb = m_streams[normEl->Stream];
+            if (s_hullProg && psb.buffer && nsb.buffer) {
+                float wvp[16];
+                m_pipelineManager.getVSConstantF(static_cast<UINT>(wvpReg), wvp, 4);
+                static bool s_hullLogged = false;
+                if (!s_hullLogged) {
+                    s_hullLogged = true;
+                    std::printf("[D3D9 OUTLINE] hull pass active wvpReg=c%d cull=%lu pos=(type=%u st=%u off=%u) norm=(type=%u st=%u off=%u) stride=(%u,%u) prims=%u\n",
+                                wvpReg, static_cast<unsigned long>(m_rs[D3DRS_CULLMODE]),
+                                posEl->Type, posEl->Stream, posEl->Offset,
+                                normEl->Type, normEl->Stream, normEl->Offset,
+                                psb.stride, nsb.stride, PrimitiveCount);
+                }
+                GLint prevCullMode = GL_BACK;
+                glGetIntegerv(GL_CULL_FACE_MODE, &prevCullMode);
+                const GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+                const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+                GLboolean prevDepthMask = GL_TRUE;
+                glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+
+                bindDefaultVao();
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+                glUseProgram(s_hullProg);
+                glUniform4fv(s_hWvp, 4, wvp);
+                static constexpr float kHullThick[5] = {0.024f, 0.036f, 0.052f, 0.070f, 0.090f};
+                const int wIdx = std::max(0, std::min(4, ::getD3D9OutlineWidth() - 1));
+                glUniform1f(s_hThick, kHullThick[wIdx]);
+                glBindBuffer(GL_ARRAY_BUFFER, psb.buffer->getVBO());
+                glEnableVertexAttribArray(static_cast<GLuint>(s_hPos));
+                glVertexAttribPointer(static_cast<GLuint>(s_hPos), 3, GL_FLOAT, GL_FALSE, psb.stride,
+                                      reinterpret_cast<const void*>(static_cast<uintptr_t>(psb.offset + posEl->Offset + BaseVertexIndex * psb.stride)));
+                glBindBuffer(GL_ARRAY_BUFFER, nsb.buffer->getVBO());
+                glEnableVertexAttribArray(static_cast<GLuint>(s_hNorm));
+                glVertexAttribPointer(static_cast<GLuint>(s_hNorm), 3, GL_FLOAT, GL_FALSE, nsb.stride,
+                                      reinterpret_cast<const void*>(static_cast<uintptr_t>(nsb.offset + normEl->Offset + BaseVertexIndex * nsb.stride)));
+                glDisable(GL_BLEND);
+                glDepthMask(GL_TRUE);
+                glEnable(GL_CULL_FACE);
+                glFrontFace(GL_CW);
+                glCullFace(m_rs[D3DRS_CULLMODE] == D3DCULL_CCW ? GL_FRONT : GL_BACK);
+                glDrawElements(convertPrimitiveType(PrimitiveType), primitiveCountToVertexCount(PrimitiveType, PrimitiveCount),
+                               i16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+                               reinterpret_cast<const void*>(static_cast<uintptr_t>(StartIndex * (i16 ? 2 : 4))));
+                glDisableVertexAttribArray(static_cast<GLuint>(s_hPos));
+                glDisableVertexAttribArray(static_cast<GLuint>(s_hNorm));
+                glCullFace(static_cast<GLenum>(prevCullMode));
+                if (!prevCull) glDisable(GL_CULL_FACE);
+                if (prevBlend) glEnable(GL_BLEND);
+                glDepthMask(prevDepthMask);
+                m_currentProgram = nullptr;
+                for (bool& e : m_attribEnabled) e = false;
+            }
+        }
+    }
     checkGLError("DrawIndexedPrimitive", __LINE__);
     return D3D_OK;
 }
@@ -4146,6 +4529,9 @@ bool toggleD3D9FpsCounter() {
 // Show a brief OSD toast message (e.g. Select + X Player LOD toggle).
 static std::atomic<int> g_toonBands{-1};
 static std::atomic<int> g_toonStyle{-1};
+static std::atomic<int> g_toonWorld{-1};
+static std::atomic<int> g_outlineMode{-1};
+static std::atomic<int> g_outlineWidth{-1};
 
 static void initToonState() {
     if (g_toonBands.load(std::memory_order_relaxed) < 0) {
@@ -4162,9 +4548,67 @@ static void initToonState() {
         if (e && *e) {
             if (std::strcmp(e, "posterize") == 0 || std::strcmp(e, "comic") == 0) s = 1;
             else if (std::strcmp(e, "anime") == 0) s = 2;
+            else if (std::strcmp(e, "modellista") == 0 || std::strcmp(e, "auto") == 0) s = 3;
         }
         g_toonStyle.store(s, std::memory_order_relaxed);
     }
+    if (g_toonWorld.load(std::memory_order_relaxed) < 0) {
+        const char* e = std::getenv("NFSU2_TOON_WORLD");
+        int tw = 1;  // default: soft world
+        if (e && *e) {
+            if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) tw = 0;
+            else if (std::strcmp(e, "full") == 0 || std::strcmp(e, "2") == 0) tw = 2;
+        }
+        g_toonWorld.store(tw, std::memory_order_relaxed);
+    }
+    if (g_outlineMode.load(std::memory_order_relaxed) < 0) {
+        const char* e = std::getenv("NFSU2_OUTLINE");
+        int o = e ? std::atoi(e) : 0;
+        if (o < 0) o = 0;
+        else if (o > 3) o = 3;
+        g_outlineMode.store(o, std::memory_order_relaxed);
+    }
+    if (g_outlineWidth.load(std::memory_order_relaxed) < 0) {
+        const char* e = std::getenv("NFSU2_OUTLINE_WIDTH");
+        int w = (e && *e) ? std::atoi(e) : 3;
+        if (w < 1) w = 1;
+        else if (w > 5) w = 5;
+        g_outlineWidth.store(w, std::memory_order_relaxed);
+    }
+}
+
+int getD3D9OutlineMode() {
+    initToonState();
+    return g_outlineMode.load(std::memory_order_relaxed);
+}
+
+const char* getD3D9OutlineName() {
+    const int o = getD3D9OutlineMode();
+    return (o == 3) ? "CAR STENCIL" : (o == 2) ? "CAR HULL" : (o == 1) ? "SOFT" : "OFF";
+}
+
+int cycleD3D9OutlineMode() {
+    initToonState();
+    int o = (g_outlineMode.load(std::memory_order_relaxed) + 1) % 4;
+    g_outlineMode.store(o, std::memory_order_relaxed);
+    return o;
+}
+
+int getD3D9OutlineWidth() {
+    initToonState();
+    return g_outlineWidth.load(std::memory_order_relaxed);
+}
+
+const char* getD3D9OutlineWidthName() {
+    const int w = getD3D9OutlineWidth();
+    return (w == 1) ? "THIN" : (w == 2) ? "FINE" : (w == 4) ? "THICK" : (w == 5) ? "BOLD" : "NORMAL";
+}
+
+int cycleD3D9OutlineWidth() {
+    initToonState();
+    int w = (g_outlineWidth.load(std::memory_order_relaxed) % 5) + 1;
+    g_outlineWidth.store(w, std::memory_order_relaxed);
+    return w;
 }
 
 int getD3D9ToonBands() {
@@ -4177,16 +4621,33 @@ int getD3D9ToonStyle() {
     return g_toonStyle.load(std::memory_order_relaxed);
 }
 
+int getD3D9ToonWorld() {
+    initToonState();
+    return g_toonWorld.load(std::memory_order_relaxed);
+}
+
+const char* getD3D9ToonWorldName() {
+    const int tw = getD3D9ToonWorld();
+    return (tw == 0) ? "OFF" : (tw == 2) ? "FULL" : "SOFT";
+}
+
+int cycleD3D9ToonWorld() {
+    initToonState();
+    int tw = (g_toonWorld.load(std::memory_order_relaxed) + 1) % 3;
+    g_toonWorld.store(tw, std::memory_order_relaxed);
+    return tw;
+}
+
 const char* getD3D9ToonStyleName() {
     initToonState();
     const int s = g_toonStyle.load(std::memory_order_relaxed);
-    return (s == 1) ? "POSTERIZE" : (s == 2) ? "ANIME" : "LUM";
+    return (s == 1) ? "POSTERIZE" : (s == 2) ? "ANIME" : (s == 3) ? "MODELLISTA" : "LUM";
 }
 
 int cycleD3D9ToonStyle(int dir) {
     initToonState();
     int s = g_toonStyle.load(std::memory_order_relaxed);
-    s = (s + (dir >= 0 ? 1 : 2)) % 3;
+    s = (s + (dir >= 0 ? 1 : 3)) % 4;
     g_toonStyle.store(s, std::memory_order_relaxed);
     return s;
 }

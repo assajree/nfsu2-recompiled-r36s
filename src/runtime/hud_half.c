@@ -681,11 +681,21 @@ int nfs_car_detail_filter_model(uint32_t model, uint32_t* flags, uint32_t solidC
     return 0;
 }
 
+volatile int g_nfsInCarQueue = 0;
+static inline void cdEnterCarTag(void) {
+    ++g_nfsInCarQueue;
+}
+static inline void cdLeaveCarTag(void) {
+    if (g_nfsInCarQueue > 0) --g_nfsInCarQueue;
+}
+
 static void cdRunCarRender(int fromTraffic) {
     cdInit();
+    cdEnterCarTag();
     if (g_aiDetail == 0 && g_trafDetail == 0 && g_playerLodPx == 0 && !g_cdDebug) {
         if (fromTraffic) sub_00616060_orig();
         else sub_00620860_orig();
+        cdLeaveCarTag();
         return;
     }
 
@@ -700,6 +710,7 @@ static void cdRunCarRender(int fromTraffic) {
             g_inPlayerCarRender = 1;
             sub_00620860_orig();
             g_inPlayerCarRender = prevPlr;
+            cdLeaveCarTag();
             return;
         }
     } else if (cls == 1) {
@@ -713,6 +724,7 @@ static void cdRunCarRender(int fromTraffic) {
     if (level <= 0) {
         if (fromTraffic) sub_00616060_orig();
         else sub_00620860_orig();
+        cdLeaveCarTag();
         return;
     }
 
@@ -764,6 +776,7 @@ static void cdRunCarRender(int fromTraffic) {
     g_curCarModelIdx  = prevIdx;
     g_curCarKeptBody  = prevBody;
     g_curCarRi        = prevRi;
+    cdLeaveCarTag();
 }
 
 void sub_00620860(void) { cdRunCarRender(0); }
