@@ -192,6 +192,29 @@ inline bool compileGLShader(GLenum type, const std::string& src, GLuint& out, co
     return true;
 }
 
+// Cel-shaded luminance quantization (NFSU2_TOON=0 off, 1->4 default, 2..8 bands).
+// Style via NFSU2_TOON_STYLE: lum (0, default) | posterize (1) | anime (2).
+// Packed into u_alphaTest.z (bands, 0 = off or 2D/UI) and u_alphaTest.w (style).
+inline const char* toonGLSL() {
+    return
+        "\tif (u_alphaTest.z > 0.5) {\n"
+        "\t\tif (u_alphaTest.w > 0.5 && u_alphaTest.w < 1.5) {\n"
+        "\t\t\tgl_FragColor.rgb = (floor(clamp(gl_FragColor.rgb, 0.0, 0.9999) * u_alphaTest.z) + 0.5) / u_alphaTest.z;\n"
+        "\t\t} else if (u_alphaTest.w >= 1.5) {\n"
+        "\t\t\tfloat tn_lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));\n"
+        "\t\t\tfloat tn_s = clamp(tn_lum, 0.0, 0.9999) * u_alphaTest.z;\n"
+        "\t\t\tfloat tn_q = (floor(tn_s) + 0.25 + 0.5 * smoothstep(0.35, 0.65, fract(tn_s))) / u_alphaTest.z;\n"
+        "\t\t\tvec3 tn_col = gl_FragColor.rgb * (tn_q / max(tn_lum, 0.001));\n"
+        "\t\t\tfloat tn_cl = dot(tn_col, vec3(0.299, 0.587, 0.114));\n"
+        "\t\t\tgl_FragColor.rgb = clamp(mix(vec3(tn_cl), tn_col, 1.4), 0.0, 1.0);\n"
+        "\t\t} else {\n"
+        "\t\t\tfloat tn_lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));\n"
+        "\t\t\tfloat tn_q = (floor(clamp(tn_lum, 0.0, 0.9999) * u_alphaTest.z) + 0.5) / u_alphaTest.z;\n"
+        "\t\t\tgl_FragColor.rgb = clamp(gl_FragColor.rgb * (tn_q / max(tn_lum, 0.001)), 0.0, 1.0);\n"
+        "\t\t}\n"
+        "\t}\n";
+}
+
 // Alpha test, evaluated in 8-bit space like D3D9 (ALPHAREF is 0..255).
 // u_alphaTest.x = D3DCMPFUNC (0 = test disabled), u_alphaTest.y = reference.
 inline const char* alphaTestGLSL() {
@@ -436,7 +459,7 @@ private:
                 src.insert(precisionPos + std::strlen(prec), std::string("\nuniform vec4 u_alphaTest;\n") + (fogMode ? fogDeclsGLSL() : ""));
             }
             size_t lastBrace = src.rfind('}');
-            if (lastBrace != std::string::npos) src.insert(lastBrace, fogGLSL(fogMode) + alphaTestGLSL());
+            if (lastBrace != std::string::npos) src.insert(lastBrace, std::string(toonGLSL()) + fogGLSL(fogMode) + alphaTestGLSL());
         }
 
         v.source = src;
@@ -632,6 +655,7 @@ inline std::string ffpPixelSource(const FFPStage* stages, int count, bool specul
     }
     if (specularEnable) s += "    cur.rgb = clamp(cur.rgb + v_specular.rgb, 0.0, 1.0);\n";
     s += "    gl_FragColor = cur;\n";
+    s += toonGLSL();
     s += fogGLSL(fogMode);
     s += alphaTestGLSL();
     s += "}\n";
@@ -656,7 +680,7 @@ struct LinkedProgram {
     std::vector<float> vsFloatShadow, psFloatShadow;
     std::vector<int> vsIntShadow, psIntShadow, vsBoolShadow, psBoolShadow;
     float lastFlip = 0.0f;
-    float lastAlpha[2] = {-1.0f, -1.0f};
+    float lastAlpha[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
     float lastRhw[4] = {0, 0, 0, 0};
     float lastWvp[16] = {};
     float lastTFactor[4] = {-1, -1, -1, -1};

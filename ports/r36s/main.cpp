@@ -34,6 +34,10 @@ extern "C" int __llvm_profile_write_file(void) __attribute__((weak));  // clang 
 extern uint32_t g_nfsScreenRotation;  // d3d9_gles.cpp
 bool toggleD3D9FpsCounter();           // d3d9_gles.cpp
 void showD3D9OsdToast(const char* msg, int durationMs);  // d3d9_gles.cpp
+int getD3D9ToonBands();                                  // d3d9_gles.cpp
+const char* getD3D9ToonStyleName();                      // d3d9_gles.cpp
+int cycleD3D9ToonStyle(int dir);                         // d3d9_gles.cpp
+int cycleD3D9ToonBands(int dir);                         // d3d9_gles.cpp
 extern "C" int nfs_cycle_player_lod_px(void);            // hud_half.c
 
 namespace {
@@ -146,6 +150,7 @@ struct SelectGate {
 };
 static SelectGate g_select;
 static bool g_quitByCombo = false;   // read by the main loop (g_running is defined further down)
+static bool g_r2Held = false;        // R2 trigger state for R2 + D-Pad toon hotkeys
 static void selectSend(bool down) {
     std::printf("[NFSU2 PAD] select -> game %s\n", down ? "down" : "up");
     g_gamepad.button(SDL_CONTROLLER_BUTTON_BACK, down, guestDrivingControls(), padSetKey);
@@ -784,6 +789,9 @@ int main(int argc, char** argv) {
                     break;
 
                 case SDL_CONTROLLERAXISMOTION:
+                    if (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+                        g_r2Held = (event.caxis.value > 16384);
+                    }
                     if (vkbdHandleAxis(event.caxis.axis, normalizeAxis(event.caxis.value))) break;
                     g_gamepad.axis(event.caxis.axis, event.caxis.value, guestDrivingControls(), padSetKey);
                     publishGamepad();
@@ -795,6 +803,28 @@ int main(int argc, char** argv) {
                     if (down) {
                         const char* n = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(event.cbutton.button));
                         std::printf("[NFSU2 PAD] %s\n", n ? n : "?");
+                    }
+                    // R2 + D-Pad: live cartoon style (Left/Right) and band count (Up/Down, 0,2..16).
+                    if (g_r2Held && (event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||
+                                     event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ||
+                                     event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP ||
+                                     event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) {
+                        if (down) {
+                            char msg[48];
+                            if (event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ||
+                                event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
+                                cycleD3D9ToonStyle(event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : -1);
+                                const int b = getD3D9ToonBands();
+                                if (b > 0) std::snprintf(msg, sizeof msg, "TOON: %s (%dB)", getD3D9ToonStyleName(), b);
+                                else std::snprintf(msg, sizeof msg, "TOON: %s (OFF)", getD3D9ToonStyleName());
+                            } else {
+                                const int b = cycleD3D9ToonBands(event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP ? 1 : -1);
+                                if (b > 0) std::snprintf(msg, sizeof msg, "TOON: %d BANDS [%s]", b, getD3D9ToonStyleName());
+                                else std::snprintf(msg, sizeof msg, "TOON: OFF");
+                            }
+                            showD3D9OsdToast(msg, 2000);
+                        }
+                        break;
                     }
                     // R3 released after Select + R3: nothing for the keyboard to do.
                     if (!down && event.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && g_select.combo) break;

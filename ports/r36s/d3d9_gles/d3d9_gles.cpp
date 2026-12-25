@@ -689,6 +689,9 @@ void glesAndroidSetRenderSize(uint32_t width, uint32_t height) {
 extern "C" ptrdiff_t g_mem_base;
 bool guestDrivingControls();
 
+int getD3D9ToonBands();
+int getD3D9ToonStyle();
+
 namespace d3d9_gles {
 
 // =============================================================================
@@ -3600,10 +3603,16 @@ bool IDirect3DDevice9GLES::prepareDraw(const void* upData, UINT upStride, INT ba
             f = static_cast<float>(D3DCMP_GREATER);
             ref = static_cast<float>(s_partOpaque > 1 ? (s_partOpaque & 0xFF) : 90);
         }
-        if (lp->alphaTestLoc != -1 && (lp->lastAlpha[0] != f || lp->lastAlpha[1] != ref)) {
-            glUniform4f(lp->alphaTestLoc, f, ref, 0.0f, 0.0f);
+        const bool isUIForToon = hasPositionT || (upData != nullptr) || !m_rs[D3DRS_ZENABLE] || !m_rs[D3DRS_ZWRITEENABLE];
+        const int curBands = ::getD3D9ToonBands();
+        const float toonZ = (curBands > 0 && !isUIForToon) ? static_cast<float>(curBands) : 0.0f;
+        const float toonW = static_cast<float>(::getD3D9ToonStyle());
+        if (lp->alphaTestLoc != -1 && (lp->lastAlpha[0] != f || lp->lastAlpha[1] != ref || lp->lastAlpha[2] != toonZ || lp->lastAlpha[3] != toonW)) {
+            glUniform4f(lp->alphaTestLoc, f, ref, toonZ, toonW);
             lp->lastAlpha[0] = f;
             lp->lastAlpha[1] = ref;
+            lp->lastAlpha[2] = toonZ;
+            lp->lastAlpha[3] = toonW;
         }
     }
     if (!programmableVS) {
@@ -4135,6 +4144,66 @@ bool toggleD3D9FpsCounter() {
 }
 
 // Show a brief OSD toast message (e.g. Select + X Player LOD toggle).
+static std::atomic<int> g_toonBands{-1};
+static std::atomic<int> g_toonStyle{-1};
+
+static void initToonState() {
+    if (g_toonBands.load(std::memory_order_relaxed) < 0) {
+        const char* e = std::getenv("NFSU2_TOON");
+        int v = e ? std::atoi(e) : 0;
+        if (v <= 0) v = 0;
+        else if (v == 1) v = 4;
+        else if (v > 16) v = 16;
+        g_toonBands.store(v, std::memory_order_relaxed);
+    }
+    if (g_toonStyle.load(std::memory_order_relaxed) < 0) {
+        const char* e = std::getenv("NFSU2_TOON_STYLE");
+        int s = 0;
+        if (e && *e) {
+            if (std::strcmp(e, "posterize") == 0 || std::strcmp(e, "comic") == 0) s = 1;
+            else if (std::strcmp(e, "anime") == 0) s = 2;
+        }
+        g_toonStyle.store(s, std::memory_order_relaxed);
+    }
+}
+
+int getD3D9ToonBands() {
+    initToonState();
+    return g_toonBands.load(std::memory_order_relaxed);
+}
+
+int getD3D9ToonStyle() {
+    initToonState();
+    return g_toonStyle.load(std::memory_order_relaxed);
+}
+
+const char* getD3D9ToonStyleName() {
+    initToonState();
+    const int s = g_toonStyle.load(std::memory_order_relaxed);
+    return (s == 1) ? "POSTERIZE" : (s == 2) ? "ANIME" : "LUM";
+}
+
+int cycleD3D9ToonStyle(int dir) {
+    initToonState();
+    int s = g_toonStyle.load(std::memory_order_relaxed);
+    s = (s + (dir >= 0 ? 1 : 2)) % 3;
+    g_toonStyle.store(s, std::memory_order_relaxed);
+    return s;
+}
+
+int cycleD3D9ToonBands(int dir) {
+    initToonState();
+    static constexpr int kBands[16] = {0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const int cur = g_toonBands.load(std::memory_order_relaxed);
+    int idx = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (kBands[i] == cur) { idx = i; break; }
+    }
+    idx = (idx + (dir >= 0 ? 1 : 15)) % 16;
+    g_toonBands.store(kBands[idx], std::memory_order_relaxed);
+    return kBands[idx];
+}
+
 void showD3D9OsdToast(const char* msg, int durationMs) {
     if (!msg) return;
     std::lock_guard<std::mutex> lk(d3d9_gles::g_osdToastMtx);
