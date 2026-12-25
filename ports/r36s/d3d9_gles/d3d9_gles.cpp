@@ -2216,6 +2216,86 @@ STDMETHODIMP IDirect3DDevice9GLES::CreateDepthStencilSurface(UINT Width, UINT He
     return D3D_OK;
 }
 
+static void stretchBlitTex(GLuint srcTex, int sw, int sh, int sx0, int sy0, int sx1, int sy1,
+                           GLenum dstTarget, GLuint dstTex, GLint dstLevel, int dw, int dh,
+                           int dx0, int dy0, int dx1, int dy1,
+                           bool flipY, bool linearFilter, GLuint fbo) {
+    static GLuint s_prog = 0;
+    static GLint s_texLoc = -1;
+    if (!s_prog) {
+        const char* vs =
+            "attribute vec2 a_pos; attribute vec2 a_uv; varying highp vec2 v_uv;\n"
+            "void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); v_uv = a_uv; }\n";
+        const char* fs =
+            "precision mediump float; uniform sampler2D u_tex; varying highp vec2 v_uv;\n"
+            "void main(){ gl_FragColor = texture2D(u_tex, v_uv); }\n";
+        GLuint v = 0, f = 0;
+        d3d9_gles::compileGLShader(GL_VERTEX_SHADER, vs, v, "stretch VS");
+        d3d9_gles::compileGLShader(GL_FRAGMENT_SHADER, fs, f, "stretch PS");
+        s_prog = glCreateProgram();
+        glAttachShader(s_prog, v);
+        glAttachShader(s_prog, f);
+        glBindAttribLocation(s_prog, 0, "a_pos");
+        glBindAttribLocation(s_prog, 1, "a_uv");
+        glLinkProgram(s_prog);
+        s_texLoc = glGetUniformLocation(s_prog, "u_tex");
+    }
+
+    const float u0 = static_cast<float>(sx0) / static_cast<float>(sw);
+    const float u1 = static_cast<float>(sx1) / static_cast<float>(sw);
+    // When copying between bottom-up backbuffer (m_rtFlip=false) and top-down offscreen RT
+    // (m_rtFlip=true), invert V so D3D top maps to GL row 0 of the offscreen texture.
+    const float v0 = flipY ? (1.0f - static_cast<float>(sy0) / static_cast<float>(sh))
+                           : (static_cast<float>(sy0) / static_cast<float>(sh));
+    const float v1 = flipY ? (1.0f - static_cast<float>(sy1) / static_cast<float>(sh))
+                           : (static_cast<float>(sy1) / static_cast<float>(sh));
+
+    const float x0 = (static_cast<float>(dx0) / static_cast<float>(dw)) * 2.0f - 1.0f;
+    const float x1 = (static_cast<float>(dx1) / static_cast<float>(dw)) * 2.0f - 1.0f;
+    const float y0 = (static_cast<float>(dy0) / static_cast<float>(dh)) * 2.0f - 1.0f;
+    const float y1 = (static_cast<float>(dy1) / static_cast<float>(dh)) * 2.0f - 1.0f;
+
+    struct V { float x, y, u, v; };
+    const V q[4] = {
+        {x0, y0, u0, v0},
+        {x1, y0, u1, v0},
+        {x0, y1, u0, v1},
+        {x1, y1, u1, v1},
+    };
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dstTarget, dstTex, dstLevel);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+
+    glViewport(0, 0, dw, dh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    glUseProgram(s_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, srcTex);
+    const GLint filter = linearFilter ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glUniform1i(s_texLoc, 0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    for (GLuint i = 2; i < 16; ++i) glDisableVertexAttribArray(i);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(V), &q[0].x);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(V), &q[0].u);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface, const RECT* pSourceRect, IDirect3DSurface9* pDestSurface, const RECT* pDestRect, D3DTEXTUREFILTERTYPE Filter) {
     static const bool enabled = [] {
         const char* e = std::getenv("NFSU2_STRETCH_RECT");
@@ -2225,9 +2305,10 @@ STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface
 
     auto* src = static_cast<IDirect3DSurface9GLES*>(pSourceSurface);
     auto* dst = static_cast<IDirect3DSurface9GLES*>(pDestSurface);
-    const GLuint dstTex = dst->getGLTexture();
     const bool srcIsBB = (src == m_defaultBackBuffer);
+    const bool dstIsBB = (dst == m_defaultBackBuffer);
     const GLuint srcTex = srcIsBB ? m_bbTex : src->getGLTexture();
+    const GLuint dstTex = dstIsBB ? m_bbTex : dst->getGLTexture();
 
     const int sw = static_cast<int>(src->getWidth());
     const int sh = static_cast<int>(src->getHeight());
@@ -2246,32 +2327,77 @@ STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface
     static int s_logN = 0;
     if (s_logN < 5) {
         ++s_logN;
-        std::printf("[D3D9 StretchRect] src=%s(%ux%u,tex=%u) [%d,%d..%d,%d] -> dst(%ux%u,tex=%u,lvl=%u) [%d,%d..%d,%d] filter=%d\n",
+        std::printf("[D3D9 StretchRect] src=%s(%ux%u,tex=%u) [%d,%d..%d,%d] -> dst=%s(%ux%u,tex=%u,lvl=%u) [%d,%d..%d,%d] filter=%d\n",
                     srcIsBB ? "BB" : "RT", src->getWidth(), src->getHeight(), srcTex,
-                    sx0, sy0, sx1, sy1, dst->getWidth(), dst->getHeight(), dstTex, dst->getLevel(),
+                    sx0, sy0, sx1, sy1, dstIsBB ? "BB" : "RT", dst->getWidth(), dst->getHeight(), dstTex, dst->getLevel(),
                     dx0, dy0, dx1, dy1, static_cast<int>(Filter));
     }
 
-    if (!dstTex) return D3D_OK;
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return D3D_OK;
+    if (sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0) return D3D_OK;
+    if (!dstTex && !dstIsBB) return D3D_OK;
     if (!srcIsBB && !srcTex) return D3D_OK;
 
-    // Optional frame divider (NFSU2_STRETCH_RATE=2..8) to cut Mali-G31 tile-flush bandwidth
-    // for raindrop refraction copies while keeping the previous copy valid (never black).
+    // Optional frame divider (NFSU2_STRETCH_RATE=2..8) with per-texture tracking.
+    // Always copy on the first frame a destination texture is seen so it never renders black.
+    // Skip throttling for fullscreen offscreen copies only when NFSU2_STRETCH_THROTTLE_FULLSCREEN=1
+    // is not set, because Enhanced Contrast samples the copy across the entire screen every frame.
     static const int stretchRate = [] {
         const char* e = std::getenv("NFSU2_STRETCH_RATE");
         int v = (e && *e) ? std::atoi(e) : 1;
         return (v < 1) ? 1 : (v > 8 ? 8 : v);
     }();
-    static uint32_t s_lastStretchFrame = 0xFFFFFFFFu;
-    static GLuint s_lastStretchDstTex = 0;
-    const uint32_t curFrame = getD3D9PresentCount();
-    if (stretchRate > 1 && dstTex == s_lastStretchDstTex && s_lastStretchFrame != 0xFFFFFFFFu &&
-        (curFrame - s_lastStretchFrame) < static_cast<uint32_t>(stretchRate)) {
+    static const bool throttleFullscreen = [] {
+        const char* e = std::getenv("NFSU2_STRETCH_THROTTLE_FULLSCREEN");
+        return e && e[0] == '1';
+    }();
+    const bool isFullscreen = (!pSourceRect && !pDestRect) ||
+                              (sx0 == 0 && sy0 == 0 && sx1 == sw && sy1 == sh &&
+                               dx0 == 0 && dy0 == 0 && dx1 == dw && dy1 == dh);
+    if (stretchRate > 1 && dstTex && (!isFullscreen || throttleFullscreen)) {
+        struct Slot { GLuint tex; uint32_t lastFrame; };
+        static Slot s_slots[8] = {};
+        const uint32_t curFrame = getD3D9PresentCount();
+        Slot* slot = nullptr;
+        for (auto& s : s_slots) {
+            if (s.tex == dstTex) { slot = &s; break; }
+        }
+        if (slot) {
+            if ((curFrame - slot->lastFrame) < static_cast<uint32_t>(stretchRate)) {
+                return D3D_OK;
+            }
+            slot->lastFrame = curFrame;
+        } else {
+            for (auto& s : s_slots) {
+                if (s.tex == 0) { slot = &s; break; }
+            }
+            if (!slot) slot = &s_slots[curFrame % 8];
+            slot->tex = dstTex;
+            slot->lastFrame = curFrame;
+        }
+    }
+
+    // Fast, exact path: textured quad blit via shader when source is a GL texture.
+    // Handles both Y-flip (bottom-up backbuffer <-> top-down offscreen RT) and arbitrary scaling.
+    if (srcTex && dstTex && m_fbo) {
+        bindDefaultVao();
+        const bool flipY = (srcIsBB != dstIsBB);
+        const bool linear = (Filter == D3DTEXF_LINEAR || Filter == D3DTEXF_ANISOTROPIC);
+        const int glDy0 = dstIsBB ? (dh - dy1) : dy0;
+        const int glDy1 = dstIsBB ? (dh - dy0) : dy1;
+        stretchBlitTex(srcTex, sw, sh, sx0, sy0, sx1, sy1,
+                       dst->getTarget(), dstTex, static_cast<GLint>(dst->getLevel()),
+                       dw, dh, dx0, glDy0, dx1, glDy1,
+                       flipY, linear, m_fbo);
+        dst->markUploaded();
+        glsc::invalidate();
+        m_currentProgram = nullptr;
+        for (bool& e : m_attribEnabled) e = false;
+        m_fboDirty = true;
         return D3D_OK;
     }
-    s_lastStretchFrame = curFrame;
-    s_lastStretchDstTex = dstTex;
 
+    // Fallback for direct window backbuffer (m_bbFbo == 0, no m_bbTex) in GLES 2.0.
     GLint prevFbo = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
     GLint prevTex = 0;
@@ -2283,14 +2409,12 @@ STDMETHODIMP IDirect3DDevice9GLES::StretchRect(IDirect3DSurface9* pSourceSurface
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src->getTarget(), srcTex, src->getLevel());
     }
 
-    // Clamp copy region to valid bounds for glCopyTexSubImage2D.
     const int cw = std::min(sx1 - sx0, dx1 - dx0);
     const int ch = std::min(sy1 - sy0, dy1 - dy0);
     if (cw > 0 && ch > 0 && sx0 >= 0 && sy0 >= 0 && sx0 + cw <= sw && sy0 + ch <= sh &&
-        dx0 >= 0 && dy0 >= 0 && dx0 + cw <= dw && dy0 + ch <= dh) {
+        dx0 >= 0 && dy0 >= 0 && dx0 + cw <= dw && dy0 + ch <= dh && dstTex) {
         glBindTexture(dst->getTarget(), dstTex);
         if (srcIsBB && m_bbFbo == 0) {
-            // Window framebuffer is bottom-up; flip Y for copy.
             const int flipY = sh - (sy0 + ch);
             glCopyTexSubImage2D(dst->getTarget(), static_cast<GLint>(dst->getLevel()), dx0, dy0, sx0, flipY, cw, ch);
         } else {
