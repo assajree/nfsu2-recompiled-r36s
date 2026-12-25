@@ -9,6 +9,7 @@
  */
 #include "recomp_types.h"
 #include "nfs_exe_addr.h"   /* v10 addresses -> the lifted exe's (config/exe_functions.txt) */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,8 +145,8 @@ void sub_005361B0(void) {
  * view->active = 0 (skipping both sub_005B9940 scenery walks and sub_005CA7A0 cubemap draws) while
  * g_CarEnvironmentMapEnable stays enabled so cars keep sampling the previous cubemap. On update
  * frames all active rows hold origTbl[row0 + (step % div)] so every cubemap face rotates evenly.
- * NFSU2_CROWD=0|1 and NFSU2_PARTICLES=0|1 optionally override g_CrowdEnable (0x870CD0) and
- * g_ParticleSystemEnable (0x870CEC) at runtime.
+ * Note: g_CrowdEnable (0x870CD0) and g_ParticleSystemEnable (0x870CEC) are seeded at boot via
+ * NFSU2_REGISTRY and left under in-game menu control rather than overwritten every frame.
  */
 /* Forward declaration for per-frame particle budget reset. */
 #if defined(NFS_R36S) && (NFS_EXE_VARIANT == NFS_EXE_V10)
@@ -165,7 +166,7 @@ static int reflTableMatch(uint32_t base) {
 }
 
 void nfs_reflect_on_present(void) {
-    static int init = 0, rate = 0, crowdOvr = -1, partOvr = -1;
+    static int init = 0, rate = 0;
     static uint32_t tblAddr = 0;
     static uint32_t origTbl[13][6];
     static int dirty = 0;
@@ -184,10 +185,6 @@ void nfs_reflect_on_present(void) {
                 rate = v >= 2 ? v : 0;
             }
         }
-        const char* ec = getenv("NFSU2_CROWD");
-        if (ec && *ec) crowdOvr = atoi(ec) ? 1 : 0;
-        const char* ep = getenv("NFSU2_PARTICLES");
-        if (ep && *ep) partOvr = atoi(ep) ? 1 : 0;
         if (rate >= 2 || rate < 0) {
             uint32_t found = 0;
             if (reflTableMatch(0x007FEE90u)) {
@@ -210,13 +207,7 @@ void nfs_reflect_on_present(void) {
                 rate = 0;
             }
         }
-        if (crowdOvr >= 0 || partOvr >= 0) {
-            printf("[NFSU2 FX] overrides: crowd=%d particles=%d\n", crowdOvr, partOvr);
-        }
     }
-
-    if (crowdOvr >= 0) *(uint32_t*)ADDR(0x00870CD0u) = (uint32_t)crowdOvr;
-    if (partOvr >= 0)  *(uint32_t*)ADDR(0x00870CECu) = (uint32_t)partOvr;
 
 #if defined(NFS_R36S) && (NFS_EXE_VARIANT == NFS_EXE_V10)
     nfs_particles_on_present();
@@ -430,10 +421,11 @@ static int g_aiMaxModels = 0, g_trafMaxModels = 0, g_aiLodPx = 0, g_playerLodPx 
 static int g_aiHiLodCount = -1;      /* -1=off, >=0: max nearest AI cars within dist allowed g_aiLodPx */
 static float g_aiHiLodDist = 10.0f;  /* metres from player car */
 static float g_aiHiLodDistSq = 100.0f;
+static float g_aiBehindPenalty = 6.0f; /* metres added to rank score when behind player */
 static int g_aiFarLodPx = 15;        /* LOD px for AI cars beyond count or distance */
 static uint32_t g_curCarRi = 0;
 #define MAX_AI_DIST_TRACK 16
-static struct { uint32_t ri; uint32_t frame; float d2; } g_aiDistTrack[MAX_AI_DIST_TRACK];
+static struct { uint32_t ri; uint32_t frame; float score; } g_aiDistTrack[MAX_AI_DIST_TRACK];
 static int g_aiShadowOvr = -1, g_aiReflectOvr = -1; /* -1=auto(follow level), 0=off, 1=keep, 2=low(<=1) */
 static int g_inPlayerCarRender = 0;
 static int g_curCarDetail = 0;       /* 0..3 for the car currently being rendered */
@@ -453,6 +445,7 @@ static void cdInit(void) {
     const char* epp = getenv("NFSU2_PLAYER_LOD_PX");
     const char* ehic = getenv("NFSU2_AI_HI_LOD_COUNT");
     const char* ehid = getenv("NFSU2_AI_HI_LOD_DIST");
+    const char* epen = getenv("NFSU2_AI_BEHIND_PENALTY");
     const char* efar = getenv("NFSU2_AI_FAR_LOD_PX");
     const char* eash = getenv("NFSU2_AI_SHADOW");
     const char* earf = getenv("NFSU2_AI_REFLECT");
@@ -492,6 +485,12 @@ static void cdInit(void) {
         g_aiHiLodDist = d;
         g_aiHiLodDistSq = d * d;
     }
+    if (epen && *epen) {
+        float p = (float)atof(epen);
+        if (p < 0.0f) p = 0.0f;
+        if (p > 100.0f) p = 100.0f;
+        g_aiBehindPenalty = p;
+    }
     if (efar && *efar) {
         int v = atoi(efar);
         if (v < 0) v = 0;
@@ -507,8 +506,8 @@ static void cdInit(void) {
     }
     g_cdDebug = (ed && ed[0] == '1') ? 1 : 0;
     if (g_aiDetail > 0 || g_trafDetail > 0 || g_playerLodPx > 0 || g_aiHiLodCount >= 0 || g_aiShadowOvr >= 0 || g_aiReflectOvr >= 0 || g_cdDebug) {
-        printf("[NFSU2 CAR_DETAIL] enabled: plrLodPx=%d ai=%d(max=%d,lodPx=%d,hiCnt=%d,hiDist=%.1fm,farPx=%d,shadow=%d,reflect=%d) traffic=%d(max=%d) debug=%d\n",
-               g_playerLodPx, g_aiDetail, g_aiMaxModels, g_aiLodPx, g_aiHiLodCount, g_aiHiLodDist, g_aiFarLodPx, g_aiShadowOvr, g_aiReflectOvr, g_trafDetail, g_trafMaxModels, g_cdDebug);
+        printf("[NFSU2 CAR_DETAIL] enabled: plrLodPx=%d ai=%d(max=%d,lodPx=%d,hiCnt=%d,hiDist=%.1fm,behindPen=%.1fm,farPx=%d,shadow=%d,reflect=%d) traffic=%d(max=%d) debug=%d\n",
+               g_playerLodPx, g_aiDetail, g_aiMaxModels, g_aiLodPx, g_aiHiLodCount, g_aiHiLodDist, g_aiBehindPenalty, g_aiFarLodPx, g_aiShadowOvr, g_aiReflectOvr, g_trafDetail, g_trafMaxModels, g_cdDebug);
     }
 }
 
@@ -783,8 +782,8 @@ int nfs_cycle_player_lod_px(void) {
     return next;
 }
 
-/* Rank active AI cars by squared distance to the player car.
- * Returns 1 if this AI car is within g_aiHiLodDist AND among the nearest g_aiHiLodCount cars. */
+/* Rank active AI cars within g_aiHiLodDist by weighted distance (behind cars add g_aiBehindPenalty).
+ * Returns 1 if this AI car is within g_aiHiLodDist AND among the lowest-score g_aiHiLodCount cars. */
 static int aiQualifiesForHiLod(uint32_t ri, float d2, int inFront, uint32_t curFrame) {
     if (g_aiHiLodCount <= 0) return 0;
     int freeIdx = -1, oldIdx = 0;
@@ -797,18 +796,19 @@ static int aiQualifiesForHiLod(uint32_t ri, float d2, int inFront, uint32_t curF
         else if (age > oldAge) { oldAge = age; oldIdx = i; }
     }
     int slot = (foundIdx >= 0) ? foundIdx : (freeIdx >= 0 ? freeIdx : oldIdx);
+    const int inRange = (d2 <= g_aiHiLodDistSq);
+    const float score = inRange ? (sqrtf(d2) + (inFront ? 0.0f : g_aiBehindPenalty)) : 1e30f;
     g_aiDistTrack[slot].ri = ri;
     g_aiDistTrack[slot].frame = curFrame;
-    /* Cars behind the player get a sentinel distance so they never consume top-N slots. */
-    g_aiDistTrack[slot].d2 = inFront ? d2 : 1e30f;
+    g_aiDistTrack[slot].score = score;
 
-    if (!inFront || d2 > g_aiHiLodDistSq) return 0;
+    if (!inRange) return 0;
 
     int rank = 0;
     for (int i = 0; i < MAX_AI_DIST_TRACK; ++i) {
         if (i == slot || g_aiDistTrack[i].ri == 0u) continue;
         if (curFrame - g_aiDistTrack[i].frame > 2u) continue;
-        if (g_aiDistTrack[i].d2 < d2 || (g_aiDistTrack[i].d2 == d2 && g_aiDistTrack[i].ri < ri)) {
+        if (g_aiDistTrack[i].score < score || (g_aiDistTrack[i].score == score && g_aiDistTrack[i].ri < ri)) {
             ++rank;
         }
     }
@@ -817,9 +817,9 @@ static int aiQualifiesForHiLod(uint32_t ri, float d2, int inFront, uint32_t curF
 
 /* Clamp eView::GetPixelSize for Player/AI cars when NFSU2_PLAYER_LOD_PX / NFSU2_AI_LOD_PX > 0
  * so sub_00620860 selects the car's own low-poly LOD mesh (complete body + all 4 wheels).
- * When NFSU2_AI_HI_LOD_COUNT >= 0, only the nearest N AI cars IN FRONT of the player and
- * within NFSU2_AI_HI_LOD_DIST metres receive g_aiLodPx; all other AI cars (including any car
- * behind the player regardless of distance) receive g_aiFarLodPx (default 15 px). */
+ * When NFSU2_AI_HI_LOD_COUNT >= 0, only the lowest-score N AI cars within NFSU2_AI_HI_LOD_DIST
+ * metres receive g_aiLodPx (cars behind the player add NFSU2_AI_BEHIND_PENALTY metres to score
+ * so front cars take priority without hard-dropping a close overtaking car). */
 void sub_0048AC80(void) {
     const int useNearest = (g_aiHiLodCount >= 0 && !g_inPlayerCarRender && g_curCarDetail > 0 && !g_curCarIsTraffic && g_curCarRi);
     int hasD2 = 0, inFront = 0;
@@ -911,7 +911,6 @@ static uint32_t g_rainOrig7FAA50 = 0, g_rainOrig8A1D38 = 0, g_rainOrig803968 = 0
 static int g_partMaxPrio = 3;       /* 0..3: max EmitterSpec+0x1F value allowed */
 static int g_partAlwaysOn = 1;      /* 0|1: let EmitterSpec+0x21 bypass off/thinning */
 static int g_partLog = 0;           /* 0|1: diagnostic stats every 120 frames */
-static int g_partForceEnable = -1;  /* -1 = leave game setting, 0|1 = override g_ParticleSystemEnable */
 static int g_partFrameCount = 0;
 static int g_partFrameKept = 0;
 static int g_partQuadKept = 0;
@@ -962,16 +961,16 @@ static uint32_t g_qbufScratchAddr = 0;
 
 static void partApplyPreset(const char* p) {
     if (!p || !*p) return;
-    if (strcmp(p, "off") == 0) {
-        g_partForceEnable = 0; g_partDensity = 0; g_partMaxFrame = 0; g_partMaxQuads = 0; g_partRain = 0; g_partMaxPrio = 0; g_partAlwaysOn = 0;
-    } else if (strcmp(p, "low") == 0) {
-        g_partForceEnable = 1; g_partDensity = 35; g_partMaxFrame = 8; g_partMaxQuads = 0; g_partRain = 0; g_partMaxPrio = 2; g_partAlwaysOn = 1;
+    /* Do not override in-game toggles (g_ParticleSystemEnable / Rain); presets only tune
+     * emitter density/caps when the player has particles enabled in-game. */
+    if (strcmp(p, "low") == 0) {
+        g_partDensity = 35; g_partMaxFrame = 8; g_partMaxQuads = 0; g_partMaxPrio = 2; g_partAlwaysOn = 1;
     } else if (strcmp(p, "medium") == 0) {
-        g_partForceEnable = 1; g_partDensity = 60; g_partMaxFrame = 16; g_partMaxQuads = 0; g_partRain = 0; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+        g_partDensity = 60; g_partMaxFrame = 16; g_partMaxQuads = 0; g_partMaxPrio = 3; g_partAlwaysOn = 1;
     } else if (strcmp(p, "high") == 0) {
-        g_partForceEnable = 1; g_partDensity = 80; g_partMaxFrame = 32; g_partMaxQuads = 0; g_partRain = 1; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+        g_partDensity = 80; g_partMaxFrame = 32; g_partMaxQuads = 0; g_partMaxPrio = 3; g_partAlwaysOn = 1;
     } else if (strcmp(p, "full") == 0) {
-        g_partForceEnable = 1; g_partDensity = 100; g_partMaxFrame = 0; g_partMaxQuads = 0; g_partRain = 1; g_partMaxPrio = 3; g_partAlwaysOn = 1;
+        g_partDensity = 100; g_partMaxFrame = 0; g_partMaxQuads = 0; g_partMaxPrio = 3; g_partAlwaysOn = 1;
     }
 }
 
@@ -1040,8 +1039,8 @@ static void partInit(void) {
         g_partBatchMode != 0 || g_partScalePct != 100 || g_partAlphaPct != 100 || g_partNearCull > 0.0f ||
         g_partAiMode != 1 || g_partAiDist > 0.0f ||
         !g_partRain || g_forceRain || g_rainDensity != 100 || g_partMaxPrio != 3 || !g_partAlwaysOn || g_partLog) {
-        printf("[NFSU2 PARTICLE] preset=%s enable=%d density=%d%% max_frame=%d max_quads=%d batch=%d scale=%d%% alpha=%d%% near_cull=%.1fm ai=%d ai_dist=%.0fm rain=%d force_rain=%d rain_dens=%d%% max_prio=%d alwayson=%d log=%d\n",
-               (preset && *preset) ? preset : "auto", g_partForceEnable, g_partDensity,
+        printf("[NFSU2 PARTICLE] preset=%s density=%d%% max_frame=%d max_quads=%d batch=%d scale=%d%% alpha=%d%% near_cull=%.1fm ai=%d ai_dist=%.0fm rain=%d force_rain=%d rain_dens=%d%% max_prio=%d alwayson=%d log=%d\n",
+               (preset && *preset) ? preset : "auto", g_partDensity,
                g_partMaxFrame, g_partMaxQuads, g_partBatchMode, g_partScalePct, g_partAlphaPct, g_partNearCull,
                g_partAiMode, g_partAiDist, g_partRain, g_forceRain, g_rainDensity, g_partMaxPrio, g_partAlwaysOn, g_partLog);
     }
@@ -1103,9 +1102,6 @@ void nfs_particles_flush_deferred(void) {
 
 void nfs_particles_on_present(void) {
     partInit();
-    if (g_partForceEnable >= 0) {
-        *(uint32_t*)ADDR(0x00870CECu) = (uint32_t)g_partForceEnable;
-    }
     g_quadStatUniqSum += (uint32_t)g_quadUniqCount;
     if (g_partLog && ++g_partStatFrames >= 120u) {
         printf("[NFSU2 PARTICLE] avg/f: calls=%.1f kept=%.1f skip_dens=%.1f skip_cap=%.1f skip_prio=%.1f skip_ai=%.1f rain_skip=%.1f | quads: calls=%.1f kept=%.1f skip=%.1f flushes=%.1f adj_same=%.1f uniq_texfx=%.1f\n",
